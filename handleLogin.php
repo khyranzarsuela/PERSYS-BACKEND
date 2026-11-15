@@ -91,11 +91,15 @@ $_SESSION['employee_id'] = (int) $user['employee_id'];
 $_SESSION['role_id']     = (int) $user['role_id'];
 $_SESSION['role_name']   = $user['role_name'];
 $_SESSION['username']    = $user['username'];
+$_SESSION['active_view'] = initial_view_for_login(
+    (int) $user['account_id'],
+    (int) $user['role_id']
+);
 
 /*
- * Redirect according to the ACCOUNT'S role.
+ * Redirect according to the ACCOUNT'S active view.
  */
-if ($_SESSION['role_id'] === ADMIN_ROLE_ID) {
+if ($_SESSION['active_view'] === VIEW_ADMIN) {
     header('Location: Pages/Admin/adminDashboard.php');
 } else {
     header('Location: Pages/Users/userDashboard.php');

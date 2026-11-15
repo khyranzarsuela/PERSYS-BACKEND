@@ -2,6 +2,7 @@
 
 require_once dirname(__DIR__, 3) . '/database.php';
 require_once dirname(__DIR__, 3) . '/session.php';
+require_once dirname(__DIR__, 3) . '/mailer.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -38,12 +39,8 @@ if (!is_logged_in()) {
     ], 401);
 }
 
-if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-    respond([
-        'success' => false,
-        'message' => 'Access denied. Admin privileges are required.'
-    ], 403);
-}
+// Only the admin view can access this endpoint.
+require_view_json(VIEW_ADMIN);
 
 /*
 |--------------------------------------------------------------------------
@@ -198,6 +195,7 @@ try {
         SELECT
             employee_id,
             employee_number,
+            deped_email,
             CONCAT(
                 last_name,
                 ', ',
@@ -436,6 +434,9 @@ try {
             'employee_name' =>
                 $employee['employee_name'],
 
+            'deped_email' =>
+                trim((string) ($employee['deped_email'] ?? '')),
+
             'activity_name' =>
                 $activityName,
 
@@ -594,11 +595,64 @@ try {
 
     $pdo->commit();
 
+    /*
+    |--------------------------------------------------------------------------
+    | DISPATCH EMAIL NOTIFICATIONS TO UNIQUE AFFECTED EMPLOYEES
+    |--------------------------------------------------------------------------
+    |
+    | Executed after commit so any email error is logged without rolling back
+    | the database changes or interrupting the remaining recipients.
+    |
+    */
+
+    $uniqueRecipients = [];
+    foreach ($validatedRows as $row) {
+        $empId = (int) $row['employee_id'];
+        if (!isset($uniqueRecipients[$empId])) {
+            $uniqueRecipients[$empId] = [
+                'email' => (string) ($row['deped_email'] ?? ''),
+                'name'  => (string) ($row['employee_name'] ?? '')
+            ];
+        }
+    }
+
+    $emailsSent = 0;
+    $emailsFailed = 0;
+
+    foreach ($uniqueRecipients as $recipient) {
+        try {
+            $sent = send_service_credit_update_email(
+                $recipient['email'],
+                $recipient['name']
+            );
+
+            if ($sent) {
+                $emailsSent++;
+            } else {
+                $emailsFailed++;
+            }
+        } catch (Throwable $mailErr) {
+            $emailsFailed++;
+            error_log(sprintf(
+                'PERSYS Service Credits email dispatch error for "%s": %s',
+                $recipient['email'],
+                $mailErr->getMessage()
+            ));
+        }
+    }
+
+    $totalRecipients = count($uniqueRecipients);
+    $emailSummaryText = $emailsFailed === 0
+        ? "{$emailsSent} email notification(s) sent."
+        : "{$emailsSent} of {$totalRecipients} email notification(s) sent.";
+
     respond([
         'success' => true,
-        'message' => 'Service credits were successfully posted.',
+        'message' => "Service credits were successfully posted. {$emailSummaryText}",
         'upload_batch_id' => $uploadBatchId,
-        'posted_count' => count($validatedRows)
+        'posted_count' => count($validatedRows),
+        'emails_sent' => $emailsSent,
+        'emails_failed' => $emailsFailed
     ]);
 
 } catch (Throwable $e) {

@@ -1,7 +1,7 @@
 # PERSYS Backend Security
 
-# Block direct access to database configuration files
-<FilesMatch "^database(\.render)?\.php$">
+# Block direct access to configuration, environment, and internal service files
+<FilesMatch "^(database(\.render)?\.php|mailer\.php|\.env(\..*)?|composer\.(json|lock))$">
     Require all denied
 </FilesMatch>
 

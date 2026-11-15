@@ -23,9 +23,8 @@ try {
         accountResponse(401, false, 'Please sign in to continue.');
     }
 
-    if ((int) ($_SESSION['role_id'] ?? 0) !== 1) {
-        accountResponse(403, false, 'Administrator access is required.');
-    }
+    // Only the admin view can access this endpoint.
+    require_view_json(VIEW_ADMIN);
 
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
         header('Allow: POST');

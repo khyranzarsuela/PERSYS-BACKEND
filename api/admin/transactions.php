@@ -25,9 +25,8 @@ if (!is_logged_in()) {
     send_tx_json(401, ['success' => false, 'message' => 'Please log in to continue.']);
 }
 
-if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-    send_tx_json(403, ['success' => false, 'message' => 'Administrator access is required.']);
-}
+// Only the admin view can access this endpoint.
+require_view_json(VIEW_ADMIN);
 
 try {
     $pdo = db();
@@ -77,6 +76,19 @@ try {
                 WHERE sct2.employee_id = lr.employee_id
                   AND sct2.credit_type_id = 2
             ), 0) AS national_balance,
+
+            COALESCE((
+                SELECT SUM(
+                    CASE
+                        WHEN sct2.transaction_type = 'EARNED'   THEN  sct2.credit_amount
+                        WHEN sct2.transaction_type = 'DEDUCTED' THEN -sct2.credit_amount
+                        ELSE 0
+                    END
+                )
+                FROM service_credit_transactions sct2
+                WHERE sct2.employee_id = lr.employee_id
+                  AND sct2.credit_type_id = 3
+            ), 0) AS wellness_balance,
 
             e.employee_id,
             e.employee_number,

@@ -84,13 +84,18 @@ try {
     $_SESSION['role_name']   = $user['role_name'];
     $_SESSION['username']    = $user['username'];
 
-    if ((int) $user['role_id'] === ADMIN_ROLE_ID) {
-          $redirect = '/PERSYS-FRONTEND/Pages/Admin/adminDashboard.html';
-    } elseif (
+    if (
+        (int) $user['role_id'] === ADMIN_ROLE_ID ||
         (int) $user['role_id'] === USER_TEACHING_ROLE_ID ||
         (int) $user['role_id'] === USER_NONTEACHING_ROLE_ID
     ) {
-        $redirect = '/PERSYS-FRONTEND/Pages/Users/userDashboard.html';
+        // Admins resume the view they used last; users are always 'user'.
+        $_SESSION['active_view'] = initial_view_for_login(
+            (int) $user['account_id'],
+            (int) $user['role_id']
+        );
+
+        $redirect = view_dashboard_path($_SESSION['active_view']);
     } else {
         logout_session();
 

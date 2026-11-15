@@ -39,12 +39,8 @@ try {
         ]);
     }
 
-    if ((int) ($_SESSION['role_id'] ?? 0) !== ADMIN_ROLE_ID) {
-        send_update_json(403, [
-            'success' => false,
-            'message' => 'Administrator access is required.'
-        ]);
-    }
+    // Only the admin view can access this endpoint.
+    require_view_json(VIEW_ADMIN);
 
     $employeeIdRaw = $_POST['employee_id'] ?? '';
 

@@ -24,16 +24,8 @@ if (!is_logged_in()) {
     exit;
 }
 
-if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-    http_response_code(403);
-
-    echo json_encode([
-        'success' => false,
-        'message' => 'Access denied. Admin privileges are required.'
-    ]);
-
-    exit;
-}
+// Only the admin view can access this endpoint.
+require_view_json(VIEW_ADMIN);
 
 /*
 |--------------------------------------------------------------------------
@@ -186,7 +178,8 @@ try {
             e.last_name
 
         ORDER BY
-            b.uploaded_at DESC
+            b.uploaded_at DESC,
+            b.upload_batch_id DESC
     ");
 
     $uploadHistory = $historyStatement->fetchAll(PDO::FETCH_ASSOC);

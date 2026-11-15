@@ -34,18 +34,14 @@ try {
         ]);
     }
 
-    // Only Teaching (2) and Non-Teaching (3) users can access this endpoint.
-    $roleId = (int) $_SESSION['role_id'];
-
-    if ($roleId !== USER_TEACHING_ROLE_ID && $roleId !== USER_NONTEACHING_ROLE_ID) {
-        send_user_profile_json(403, [
-            'success' => false,
-            'message' => 'Access restricted to personnel accounts.'
-        ]);
-    }
+    // Only the user view (regular users, or an admin switched to user view).
+    require_view_json(VIEW_USER);
 
     $pdo = db();
 
+    // Read the profile from the logged-in account itself. An admin in user
+    // view has no separate Teaching/Non-Teaching account anymore, so we no
+    // longer require a role 2/3 account row.
     $stmt = $pdo->prepare("
         SELECT
             e.employee_id,
@@ -60,21 +56,22 @@ try {
             e.date_original_appointment,
             e.date_last_promotion,
             e.deped_email,
-            a.username,
-            r.role_name
+            a.username
         FROM employees e
         INNER JOIN accounts a
             ON a.employee_id = e.employee_id
-        INNER JOIN roles r
-            ON r.role_id = a.role_id
         WHERE e.employee_id = ?
+          AND a.account_id = ?
           AND a.is_active = 1
-          AND a.role_id IN (?, ?)
         LIMIT 1
     ");
 
-    $stmt->execute([(int) $_SESSION['employee_id'], USER_TEACHING_ROLE_ID, USER_NONTEACHING_ROLE_ID]);
+    $stmt->execute([(int) $_SESSION['employee_id'], (int) $_SESSION['account_id']]);
     $profile = $stmt->fetch();
+
+    if ($profile) {
+        $profile['role_name'] = display_role_name();
+    }
 
     if (!$profile) {
         send_user_profile_json(404, [

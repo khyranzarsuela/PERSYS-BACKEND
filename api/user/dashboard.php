@@ -34,15 +34,8 @@ try {
         ]);
     }
 
-    // Only Teaching (2) and Non-Teaching (3) users can access this endpoint.
-    $roleId = (int) $_SESSION['role_id'];
-
-    if ($roleId !== USER_TEACHING_ROLE_ID && $roleId !== USER_NONTEACHING_ROLE_ID) {
-        send_user_dashboard_json(403, [
-            'success' => false,
-            'message' => 'Access restricted to personnel accounts.'
-        ]);
-    }
+    // Only the user view (regular users, or an admin switched to user view).
+    require_view_json(VIEW_USER);
 
     $pdo   = db();
     $empId = (int) $_SESSION['employee_id'];
@@ -104,7 +97,7 @@ try {
         'data' => [
             'user' => [
                 'username'  => $_SESSION['username'],
-                'role_name' => $_SESSION['role_name'],
+                'role_name' => display_role_name(),
             ],
             'stats' => [
                 'pending'  => $pendingCount,

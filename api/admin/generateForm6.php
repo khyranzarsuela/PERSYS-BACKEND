@@ -11,7 +11,7 @@ use setasign\Fpdi\Fpdi;
 start_app_session();
 
 // Only admins may generate Form 6.
-if (!is_logged_in() || (int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
+if (!is_logged_in() || !is_active_view(VIEW_ADMIN)) {
     http_response_code(403);
     exit('Access denied.');
 }
@@ -64,8 +64,20 @@ if ($request['status'] === 'Rejected') {
     exit('Form 6 is unavailable for rejected leave requests.');
 }
 
-// ── Load PDF template ───────────────────────────────────────────
-$templatePath = dirname(__DIR__, 2) . '/Documents/Form6_Clean_Template.pdf';
+// ── Select PDF template based on leave type ────────────────────
+//
+// Maternity Leave  → Form6_Maternity_Leave.pdf
+// SH Leave         → Form6_SH_Leave.pdf (principal-only, reserved for future use)
+// All other types  → Form6_Regular_Leave.pdf
+//
+$leaveTypeNorm = strtolower(trim($request['leave_type_name']));
+
+$templateFile = match(true) {
+    $leaveTypeNorm === 'maternity leave' => 'Form6_Maternity_Leave.pdf',
+    default                              => 'Form6_Regular_Leave.pdf',
+};
+
+$templatePath = dirname(__DIR__, 2) . '/Documents/' . $templateFile;
 
 if (!file_exists($templatePath)) {
     http_response_code(500);
@@ -89,47 +101,47 @@ $pdf->useTemplate($templateId);
 $pdf->SetTextColor(0, 0, 0);
 
 // Office / Department
-$pdf->SetFont('Arial', '', 10);
-$pdf->SetXY(25, 47);
-$pdf->Write(5, 'BCSHS-SAC');
+$pdf->SetFont('Arial', 'B', 8);
+// $pdf->SetXY(25, 47);
+// $pdf->Write(5, 'BCSHS-SAC');
 
 // Employee name (Last | First | Middle)
-$pdf->SetXY(93, 47);
+$pdf->SetXY(110, 45);
 $pdf->Write(5, strtoupper($request['last_name']));
 
-$pdf->SetXY(130, 47);
+$pdf->SetXY(135, 45);
 $pdf->Write(5, strtoupper($request['first_name']));
 
-$pdf->SetXY(165, 47);
+$pdf->SetXY(150, 45);
 $pdf->Write(5, strtoupper($request['middle_name'] ?? ''));
 
 // Date of Filing
-$pdf->SetXY(43, 60);
+$pdf->SetXY(53, 53);
 $pdf->Write(5, date('m/d/Y', strtotime($request['date_filed'])));
 
 // Position
-$pdf->SetXY(105, 59);
+$pdf->SetXY(130, 53);
 $pdf->Write(5, strtoupper($request['position']));
 
-// Leave type checkbox
-$leaveType = strtolower(trim($request['leave_type_name']));
+// Leave type checkbox — reuses $leaveTypeNorm from template selection above
+$leaveType = $leaveTypeNorm;
 
 $pdf->SetFont('Arial', 'B', 12);
 
 $checkboxPositions = [
-    'vacation leave'                      => [15.5, 78],
-    'mandatory/forced leave'              => [15.5, 83],
-    'sick leave'                          => [15.5, 88],
-    'maternity leave'                     => [15.5, 94],
-    'paternity leave'                     => [15.5, 99],
-    'special privilege leave'             => [15.5, 104],
-    'solo parent leave'                   => [15.5, 109],
-    'study leave'                         => [15.5, 114],
-    '10-day vawc leave'                   => [15.5, 120],
-    'rehabilitation privilege leave'      => [15.5, 125],
-    'special leave benefits for women'    => [15.5, 130],
-    'special emergency (calamity) leave'  => [15.5, 135],
-    'adoption leave'                      => [15.5, 140],
+    'vacation leave'                      => [7, 70],
+    'mandatory/forced leave'              => [7, 75],
+    'sick leave'                          => [7, 80],
+    'maternity leave'                     => [7, 85],
+    'paternity leave'                     => [7, 90],
+    'special privilege leave'             => [7, 95],
+    'solo parent leave'                   => [7, 100],
+    'study leave'                         => [7, 105],
+    '10-day vawc leave'                   => [7, 110],
+    'rehabilitation privilege leave'      => [7, 115],
+    'special leave benefits for women'    => [7, 120],
+    'special emergency (calamity) leave'  => [7, 125],
+    'adoption leave'                      => [7, 130],
 ];
 
 if (isset($checkboxPositions[$leaveType])) {
@@ -142,15 +154,15 @@ if (isset($checkboxPositions[$leaveType])) {
 if ($leaveType === 'others') {
     $otherDescription = trim($request['reason_details'] ?? '');
     if ($otherDescription !== '' && strtolower($otherDescription) !== 'n/a') {
-        $pdf->SetFont('Arial', '', 9);
-        $pdf->SetXY(20, 148);
+        $pdf->SetFont('Arial', 'B', 8);
+        $pdf->SetXY(30, 140);
         $pdf->Write(5, $otherDescription);
     }
 }
 
 // Total Working Days
-$pdf->SetFont('Arial', '', 10);
-$pdf->SetXY(43, 160);
+$pdf->SetFont('Arial', 'B', 8);
+$pdf->SetXY(43, 150);
 $pdf->Write(5, rtrim(
     rtrim(number_format((float) $request['total_leave_days'], 2, '.', ''), '0'),
     '.'
@@ -163,7 +175,7 @@ $inclusiveDates = $startDate === $endDate
     ? $startDate
     : $startDate . ' - ' . $endDate;
 
-$pdf->SetXY(40, 169);
+$pdf->SetXY(20, 160);
 $pdf->Write(5, $inclusiveDates);
 
 // ── Stream PDF inline ───────────────────────────────────────────

@@ -25,9 +25,8 @@ if (!is_logged_in()) {
     send_process_json(401, ['success' => false, 'message' => 'Please log in to continue.']);
 }
 
-if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-    send_process_json(403, ['success' => false, 'message' => 'Administrator access is required.']);
-}
+// Only the admin view can access this endpoint.
+require_view_json(VIEW_ADMIN);
 
 // Accept both JSON and form-encoded bodies
 $input = json_decode(file_get_contents('php://input'), true);
@@ -56,10 +55,10 @@ if ($targetStatus === 'Approved') {
         ? filter_var($input['credit_type_id'], FILTER_VALIDATE_INT)
         : false;
 
-    if (!in_array($creditTypeId, [1, 2], true)) {
+    if (!in_array($creditTypeId, [1, 2, 3], true)) {
         send_process_json(400, [
             'success' => false,
-            'message' => 'Select Local (1) or National (2) Service Credits.'
+            'message' => 'Select Local (1), National (2), or Wellness (3) Service Credits.'
         ]);
     }
 }

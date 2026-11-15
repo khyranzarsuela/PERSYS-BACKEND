@@ -34,13 +34,8 @@ try {
         ]);
     }
 
-    // Only Admin accounts can retrieve personnel records.
-    if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-        send_employees_json(403, [
-            'success' => false,
-            'message' => 'Administrator access is required.'
-        ]);
-    }
+    // Only the admin view can retrieve personnel records.
+    require_view_json(VIEW_ADMIN);
 
     $pdo = db();
 
@@ -61,6 +56,7 @@ try {
             e.personnel_type,
 
             a.account_id,
+            a.role_id,
             a.username,
             a.created_at AS account_created_at,
             a.is_active,

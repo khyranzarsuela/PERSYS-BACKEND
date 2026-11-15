@@ -39,7 +39,14 @@ try {
             'employee_id' => (int) $_SESSION['employee_id'],
             'role_id' => (int) $_SESSION['role_id'],
             'role_name' => $_SESSION['role_name'],
-            'username' => $_SESSION['username']
+            'username' => $_SESSION['username'],
+
+            // Switch Account
+            'active_view' => get_active_view(),
+            'allowed_views' => allowed_views(),
+            'can_switch' => can_switch_view(),
+            'display_role_name' => display_role_name(),
+            'personnel_type' => current_personnel_type()
         ]
     ]);
 

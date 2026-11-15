@@ -42,12 +42,8 @@ if (!is_logged_in()) {
     ], 401);
 }
 
-if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-    respond([
-        'success' => false,
-        'message' => 'Access denied. Admin privileges are required.'
-    ], 403);
-}
+// Only the admin view can access this endpoint.
+require_view_json(VIEW_ADMIN);
 
 /*
 |--------------------------------------------------------------------------

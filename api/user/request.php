@@ -24,14 +24,8 @@ if (!is_logged_in()) {
     ]);
 }
 
-$roleId = (int) $_SESSION['role_id'];
-
-if ($roleId !== USER_TEACHING_ROLE_ID && $roleId !== USER_NONTEACHING_ROLE_ID) {
-    send_request_json(403, [
-        'success' => false,
-        'message' => 'Access restricted to personnel accounts.'
-    ]);
-}
+// Only the user view (regular users, or an admin switched to user view).
+require_view_json(VIEW_USER);
 
 $empId = (int) $_SESSION['employee_id'];
 
@@ -76,7 +70,7 @@ try {
             'data'    => [
                 'user' => [
                     'username'  => $_SESSION['username'],
-                    'role_name' => $_SESSION['role_name'],
+                    'role_name' => display_role_name(),
                 ],
                 'leave_types' => $leaveTypes,
                 'requests'    => $requests,
@@ -105,25 +99,48 @@ try {
         $reasonDetails = trim((string) ($input['reason_details']   ?? ''));
 
         if (!$leaveTypeId || $startDate === '' || $endDate === ''
-                || $totalDays === false || $totalDays <= 0
-                || $reasonDetails === '') {
+                || $totalDays === false || $totalDays <= 0) {
             send_request_json(422, [
                 'success' => false,
-                'message' => 'All fields are required and total days must be at least 1.'
+                'message' => 'Leave type, dates, and total days are required and total days must be at least 1.'
             ]);
         }
 
-        // Validate that the chosen leave type is active
+        // Validate that the chosen leave type is active and fetch its name
         $stmtCheck = $pdo->prepare(
-            "SELECT COUNT(*) FROM leave_types
+            "SELECT leave_type_name FROM leave_types
              WHERE leave_type_id = ? AND is_active = 1"
         );
         $stmtCheck->execute([$leaveTypeId]);
+        $leaveTypeName = $stmtCheck->fetchColumn();
 
-        if ((int) $stmtCheck->fetchColumn() === 0) {
+        if ($leaveTypeName === false) {
             send_request_json(422, [
                 'success' => false,
                 'message' => 'The selected leave type is not available.'
+            ]);
+        }
+
+        // Reason is required only when leave type is "Others"
+        $isOthers = strtolower(trim($leaveTypeName)) === 'others';
+        if ($isOthers && $reasonDetails === '') {
+            send_request_json(422, [
+                'success' => false,
+                'message' => 'Reason / Details is required for "Others" leave type.'
+            ]);
+        }
+
+        // Wellness cap — "Others" + reason contains "wellness" → max 3 days
+        if ($isOthers
+            && stripos($reasonDetails, 'wellness') !== false
+            && $totalDays > 3
+        ) {
+            send_request_json(422, [
+                'success' => false,
+                'message' => sprintf(
+                    'Wellness leave is limited to a maximum of 3 days. You requested %.0f day(s).',
+                    $totalDays
+                )
             ]);
         }
 

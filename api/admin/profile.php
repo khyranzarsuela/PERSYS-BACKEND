@@ -35,13 +35,8 @@ try {
         ]);
     }
 
-    // Only administrators can access this endpoint.
-    if ((int) $_SESSION['role_id'] !== ADMIN_ROLE_ID) {
-        send_profile_json(403, [
-            'success' => false,
-            'message' => 'Administrator access is required.'
-        ]);
-    }
+    // Only the admin view can access this endpoint.
+    require_view_json(VIEW_ADMIN);
 
     $pdo = db();
 
@@ -68,11 +63,12 @@ try {
         INNER JOIN roles r
             ON r.role_id = a.role_id
         WHERE e.employee_id = ?
+          AND a.account_id = ?
           AND a.is_active = 1
         LIMIT 1
     ");
 
-    $stmt->execute([(int) $_SESSION['employee_id']]);
+    $stmt->execute([(int) $_SESSION['employee_id'], (int) $_SESSION['account_id']]);
     $profile = $stmt->fetch();
 
     if (!$profile) {
