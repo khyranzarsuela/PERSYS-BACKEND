@@ -16,6 +16,9 @@ if (!is_logged_in() || !is_active_view(VIEW_ADMIN)) {
     exit('Access denied.');
 }
 
+// Release the session lock early so concurrent requests aren't blocked.
+session_write_close();
+
 $pdo = db();
 
 // ── Validate request_id ─────────────────────────────────────────
@@ -59,7 +62,7 @@ if (!$request) {
 }
 
 // Form 6 is only available for Pending and Approved requests.
-if ($request['status'] === 'Rejected') {
+if (strtolower(trim((string) $request['status'])) === 'rejected') {
     http_response_code(403);
     exit('Form 6 is unavailable for rejected leave requests.');
 }
@@ -178,12 +181,21 @@ $inclusiveDates = $startDate === $endDate
 $pdf->SetXY(20, 160);
 $pdf->Write(5, $inclusiveDates);
 
-// ── Stream PDF inline ───────────────────────────────────────────
-$safeNumber = preg_replace('/[^A-Za-z0-9_-]/', '_', $request['request_number']);
+// ── Stream PDF inline (single clean header set + Content-Length) ──
+$safeNumber = preg_replace('/[^A-Za-z0-9_-]/', '_', (string) $request['request_number']);
 $filename   = 'Form6_' . $safeNumber . '.pdf';
+
+$pdfBytes = $pdf->Output('S');
+
+while (ob_get_level() > 0) {
+    ob_end_clean();
+}
 
 header('Content-Type: application/pdf');
 header('Content-Disposition: inline; filename="' . $filename . '"');
+header('Content-Length: ' . strlen($pdfBytes));
+header('Cache-Control: private, max-age=0, must-revalidate');
+header('Pragma: public');
 
-$pdf->Output('I', $filename);
+echo $pdfBytes;
 exit;
