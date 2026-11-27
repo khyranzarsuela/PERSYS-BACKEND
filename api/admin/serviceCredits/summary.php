@@ -187,6 +187,276 @@ try {
 
     /*
     |--------------------------------------------------------------------------
+    | 7B. GET EMPLOYEES LIST FOR MANUAL SERVICE CREDIT UPLOAD
+    |--------------------------------------------------------------------------
+    */
+
+    $employeesStatement = $pdo->query("
+        SELECT
+            employee_id,
+            employee_number,
+            CONCAT(
+                last_name,
+                ', ',
+                first_name,
+                CASE
+                    WHEN middle_name IS NOT NULL
+                         AND middle_name <> ''
+                    THEN CONCAT(' ', middle_name)
+                    ELSE ''
+                END
+            ) AS employee_name,
+            CONCAT(
+                first_name,
+                CASE
+                    WHEN middle_name IS NOT NULL
+                         AND middle_name <> ''
+                    THEN CONCAT(' ', middle_name)
+                    ELSE ''
+                END,
+                ' ',
+                last_name
+            ) AS display_name
+        FROM employees
+        ORDER BY last_name ASC, first_name ASC
+    ");
+
+    $employeesList = $employeesStatement->fetchAll(PDO::FETCH_ASSOC);
+
+
+    /*
+    |--------------------------------------------------------------------------
+    | 7C. GET PERSONNEL SERVICE CREDITS RECORDS (ALL EMPLOYEES TRACKER)
+    |--------------------------------------------------------------------------
+    */
+
+    $personnelRecordsStatement = $pdo->query("
+        SELECT
+            e.employee_id,
+            e.employee_number,
+            e.personnel_type,
+            CONCAT(
+                e.first_name,
+                CASE
+                    WHEN e.middle_name IS NOT NULL
+                         AND e.middle_name <> ''
+                    THEN CONCAT(' ', e.middle_name)
+                    ELSE ''
+                END,
+                ' ',
+                e.last_name
+            ) AS employee_name,
+
+            COALESCE(SUM(CASE
+                WHEN t.transaction_type = 'EARNED'
+                 AND (t.credit_type_id = 1 OR UPPER(TRIM(sct.credit_type_name)) = 'LOCAL')
+                THEN t.credit_amount ELSE 0 END), 0) AS earned_local,
+
+            COALESCE(SUM(CASE
+                WHEN t.transaction_type = 'EARNED'
+                 AND (t.credit_type_id = 2 OR UPPER(TRIM(sct.credit_type_name)) = 'NATIONAL')
+                THEN t.credit_amount ELSE 0 END), 0) AS earned_national,
+
+            COALESCE(SUM(CASE
+                WHEN t.transaction_type = 'EARNED'
+                 AND (t.credit_type_id = 3 OR UPPER(TRIM(sct.credit_type_name)) = 'WELLNESS')
+                THEN t.credit_amount ELSE 0 END), 0) AS earned_wellness,
+
+            COALESCE(SUM(CASE
+                WHEN t.transaction_type = 'DEDUCTED'
+                 AND (t.credit_type_id = 1 OR UPPER(TRIM(sct.credit_type_name)) = 'LOCAL')
+                THEN t.credit_amount ELSE 0 END), 0) AS used_local,
+
+            COALESCE(SUM(CASE
+                WHEN t.transaction_type = 'DEDUCTED'
+                 AND (t.credit_type_id = 2 OR UPPER(TRIM(sct.credit_type_name)) = 'NATIONAL')
+                THEN t.credit_amount ELSE 0 END), 0) AS used_national,
+
+            COALESCE(SUM(CASE
+                WHEN t.transaction_type = 'DEDUCTED'
+                 AND (t.credit_type_id = 3 OR UPPER(TRIM(sct.credit_type_name)) = 'WELLNESS')
+                THEN t.credit_amount ELSE 0 END), 0) AS used_wellness
+
+        FROM employees e
+        LEFT JOIN service_credit_transactions t
+            ON t.employee_id = e.employee_id
+        LEFT JOIN service_credit_types sct
+            ON sct.credit_type_id = t.credit_type_id
+        GROUP BY
+            e.employee_id,
+            e.employee_number,
+            e.personnel_type,
+            e.first_name,
+            e.middle_name,
+            e.last_name
+        ORDER BY
+            e.last_name ASC,
+            e.first_name ASC
+    ");
+
+    $rawPersonnelRecords = $personnelRecordsStatement->fetchAll(PDO::FETCH_ASSOC);
+    $personnelRecords = [];
+
+    foreach ($rawPersonnelRecords as $rec) {
+        $earnedLocal    = (float) $rec['earned_local'];
+        $earnedNational = (float) $rec['earned_national'];
+        $earnedWellness = (float) $rec['earned_wellness'];
+
+        $usedLocal      = (float) $rec['used_local'];
+        $usedNational   = (float) $rec['used_national'];
+        $usedWellness   = (float) $rec['used_wellness'];
+
+        $rawRole = trim((string) ($rec['personnel_type'] ?? ''));
+        if (strcasecmp($rawRole, 'Teaching') === 0) {
+            $roleLabel = 'Teaching';
+        } elseif (strcasecmp($rawRole, 'Non-Teaching') === 0 || strcasecmp($rawRole, 'Non Teaching') === 0) {
+            $roleLabel = 'Non-Teaching';
+        } else {
+            $roleLabel = $rawRole !== '' ? $rawRole : '—';
+        }
+
+        $personnelRecords[] = [
+            'employee_id'      => (int) $rec['employee_id'],
+            'employee_number'  => (string) $rec['employee_number'],
+            'employee_name'    => trim((string) $rec['employee_name']),
+            'role'             => $roleLabel,
+            'balance_local'    => $earnedLocal - $usedLocal,
+            'balance_national' => $earnedNational - $usedNational,
+            'balance_wellness' => $earnedWellness - $usedWellness,
+            'earned_local'     => $earnedLocal,
+            'earned_national'  => $earnedNational,
+            'earned_wellness'  => $earnedWellness,
+            'used_local'       => $usedLocal,
+            'used_national'    => $usedNational,
+            'used_wellness'    => $usedWellness,
+        ];
+    }
+
+
+    /*
+    |--------------------------------------------------------------------------
+    | 7D. GET INDIVIDUAL SERVICE CREDIT UPLOAD TRANSACTIONS HISTORY
+    |--------------------------------------------------------------------------
+    */
+
+    $uploadTxStmt = $pdo->query("
+        SELECT
+            t.transaction_id,
+            t.employee_id,
+            t.credit_type_id,
+            t.upload_batch_id,
+            t.activity_name,
+            t.activity_start_date,
+            t.activity_end_date,
+            t.credit_amount,
+            t.created_at,
+            b.file_name AS batch_file_name,
+            b.uploaded_at AS batch_uploaded_at,
+            b.status AS batch_status,
+            b.posted_at AS batch_posted_at,
+            emp.employee_number,
+            emp.personnel_type,
+            CONCAT(
+                emp.first_name,
+                CASE
+                    WHEN emp.middle_name IS NOT NULL AND emp.middle_name <> ''
+                    THEN CONCAT(' ', emp.middle_name)
+                    ELSE ''
+                END,
+                ' ',
+                emp.last_name
+            ) AS employee_name,
+            CONCAT(
+                up_emp.first_name,
+                CASE
+                    WHEN up_emp.middle_name IS NOT NULL AND up_emp.middle_name <> ''
+                    THEN CONCAT(' ', up_emp.middle_name)
+                    ELSE ''
+                END,
+                ' ',
+                up_emp.last_name
+            ) AS uploaded_by_name,
+            sct.credit_type_name
+        FROM service_credit_transactions t
+        INNER JOIN employees emp
+            ON emp.employee_id = t.employee_id
+        LEFT JOIN credit_upload_batches b
+            ON b.upload_batch_id = t.upload_batch_id
+        LEFT JOIN accounts up_acc
+            ON up_acc.account_id = COALESCE(b.uploaded_by, t.created_by)
+        LEFT JOIN employees up_emp
+            ON up_emp.employee_id = up_acc.employee_id
+        LEFT JOIN service_credit_types sct
+            ON sct.credit_type_id = t.credit_type_id
+        WHERE t.transaction_type = 'EARNED'
+        ORDER BY
+            COALESCE(b.uploaded_at, t.created_at) DESC,
+            t.transaction_id DESC
+    ");
+
+    $rawUploadTxRows = $uploadTxStmt->fetchAll(PDO::FETCH_ASSOC);
+    $uploadTransactionsHistory = [];
+
+    foreach ($rawUploadTxRows as $txRow) {
+        $rawRole = trim((string) ($txRow['personnel_type'] ?? ''));
+        if (strcasecmp($rawRole, 'Teaching') === 0 || strcasecmp($rawRole, 'T') === 0) {
+            $roleFull = 'Teaching';
+        } elseif (
+            strcasecmp($rawRole, 'Non-Teaching') === 0 ||
+            strcasecmp($rawRole, 'Non Teaching') === 0 ||
+            strcasecmp($rawRole, 'NT') === 0
+        ) {
+            $roleFull = 'Non-Teaching';
+        } else {
+            $roleFull = $rawRole !== '' ? $rawRole : '—';
+        }
+
+        $rawCreditName = strtoupper(trim((string) ($txRow['credit_type_name'] ?? '')));
+        $creditTypeId = (int) ($txRow['credit_type_id'] ?? 0);
+        if ($rawCreditName === 'LOCAL' || $creditTypeId === 1) {
+            $creditTypeFull = 'Local';
+        } elseif ($rawCreditName === 'NATIONAL' || $creditTypeId === 2) {
+            $creditTypeFull = 'National';
+        } elseif ($rawCreditName === 'WELLNESS' || $creditTypeId === 3) {
+            $creditTypeFull = 'Wellness';
+        } elseif ($rawCreditName !== '') {
+            $creditTypeFull = ucfirst(strtolower($rawCreditName));
+        } else {
+            $creditTypeFull = '—';
+        }
+
+        $rawBatchFile = trim((string) ($txRow['batch_file_name'] ?? ''));
+        $isManual = ($rawBatchFile === '' || strcasecmp($rawBatchFile, 'Manual Upload') === 0);
+        $uploadTypeLabel = $isManual ? 'Manual Upload' : 'Excel Upload';
+        $displayFileName = $isManual ? 'N/A' : $rawBatchFile;
+
+        $uploadedAtRaw = trim((string) ($txRow['batch_uploaded_at'] ?? ''));
+        if ($uploadedAtRaw === '') {
+            $uploadedAtRaw = trim((string) ($txRow['created_at'] ?? ''));
+        }
+
+        $uploadTransactionsHistory[] = [
+            'transaction_id'      => (int) $txRow['transaction_id'],
+            'upload_batch_id'     => (int) ($txRow['upload_batch_id'] ?? 0),
+            'employee_id'         => (int) $txRow['employee_id'],
+            'employee_number'     => (string) ($txRow['employee_number'] ?? ''),
+            'employee_name'       => trim((string) ($txRow['employee_name'] ?? '')),
+            'role'                => $roleFull,
+            'credit_type'         => $creditTypeFull,
+            'credit_amount'       => (float) ($txRow['credit_amount'] ?? 0),
+            'activity_name'       => trim((string) ($txRow['activity_name'] ?? '')),
+            'activity_start_date' => trim((string) ($txRow['activity_start_date'] ?? '')),
+            'activity_end_date'   => trim((string) ($txRow['activity_end_date'] ?? '')),
+            'uploaded_at'         => $uploadedAtRaw,
+            'uploaded_by_name'    => trim((string) ($txRow['uploaded_by_name'] ?? '')) ?: 'Admin',
+            'upload_type'         => $uploadTypeLabel,
+            'file_name'           => $displayFileName,
+        ];
+    }
+
+
+    /*
+    |--------------------------------------------------------------------------
     | 8. RETURN JSON RESPONSE
     |--------------------------------------------------------------------------
     */
@@ -201,7 +471,11 @@ try {
             'total_local_credits' => $totalLocalCredits,
             'total_national_credits' => $totalNationalCredits,
             'total_upload_records' => (int) $uploadService['total_upload_records'],
-            'upload_history' => $uploadHistory
+            'total_uploaded_files' => count($uploadHistory),
+            'upload_history' => $uploadHistory,
+            'upload_transactions_history' => $uploadTransactionsHistory,
+            'employees' => $employeesList,
+            'personnel_records' => $personnelRecords
         ]
     ]);
 

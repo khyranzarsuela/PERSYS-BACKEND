@@ -72,15 +72,25 @@ try {
     $stmt->execute();
     $pendingLeaveCount = (int) $stmt->fetchColumn();
 
-    // Get the three most recent pending leave requests.
+    // Get all pending leave requests (newest first) with full details for the View modal.
     $stmt = $pdo->prepare("
         SELECT
             lr.leave_request_id,
             lr.request_number,
+            lr.date_filed,
             lr.start_datetime,
+            lr.end_datetime,
+            lr.total_leave_days,
+            lr.reason_details,
             lr.status,
+            lr.credit_type_id,
+            sct.credit_type_name,
+            e.employee_id,
+            e.employee_number,
             e.first_name,
+            e.middle_name,
             e.last_name,
+            e.position,
             e.personnel_type,
             lt.leave_type_name
         FROM leave_requests lr
@@ -88,9 +98,12 @@ try {
             ON lr.employee_id = e.employee_id
         INNER JOIN leave_types lt
             ON lr.leave_type_id = lt.leave_type_id
+        LEFT JOIN service_credit_types sct
+            ON sct.credit_type_id = lr.credit_type_id
         WHERE lr.status = 'Pending'
-        ORDER BY lr.created_at DESC
-        LIMIT 3
+        ORDER BY
+            lr.date_filed DESC,
+            lr.leave_request_id DESC
     ");
     $stmt->execute();
 

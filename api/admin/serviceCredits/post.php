@@ -185,6 +185,30 @@ try {
         ], 500);
     }
 
+    // Ensure WELLNESS exists in service_credit_types for Manual Upload / Wellness credits
+    if (!isset($creditTypeMap['WELLNESS'])) {
+        try {
+            $insertWellness = $pdo->prepare("
+                INSERT INTO service_credit_types (credit_type_name)
+                VALUES ('Wellness')
+            ");
+            $insertWellness->execute();
+            $creditTypeMap['WELLNESS'] = (int) $pdo->lastInsertId();
+        } catch (Throwable $ignoreErr) {
+            // Re-query in case of concurrent insert or fixed credit_type_id = 3
+            $wStmt = $pdo->query("
+                SELECT credit_type_id
+                FROM service_credit_types
+                WHERE UPPER(TRIM(credit_type_name)) = 'WELLNESS'
+                LIMIT 1
+            ");
+            $wRow = $wStmt ? $wStmt->fetch(PDO::FETCH_ASSOC) : false;
+            if ($wRow) {
+                $creditTypeMap['WELLNESS'] = (int) $wRow['credit_type_id'];
+            }
+        }
+    }
+
     /*
     |--------------------------------------------------------------------------
     | PREPARE EMPLOYEE LOOKUP
@@ -394,10 +418,14 @@ try {
 
         if (
             $nature !== 'LOCAL' &&
-            $nature !== 'NATIONAL'
+            $nature !== 'NATIONAL' &&
+            $nature !== 'WELLNESS'
         ) {
             $rowErrors[] =
-                'Nature of service credit must be LOCAL or NATIONAL.';
+                'Nature of service credit must be LOCAL, NATIONAL, or WELLNESS.';
+        } elseif (!isset($creditTypeMap[$nature])) {
+            $rowErrors[] =
+                "Service credit type {$nature} is not configured in the database.";
         }
 
         /*

@@ -48,6 +48,7 @@ try {
             e.last_name,
             e.first_name,
             e.middle_name,
+            e.personnel_type,
             e.plantilla_item_number,
             e.position,
             e.salary_grade,
@@ -56,6 +57,7 @@ try {
             e.date_last_promotion,
             e.deped_email,
             a.username,
+            a.is_active,
             r.role_name
         FROM employees e
         INNER JOIN accounts a
@@ -87,6 +89,7 @@ try {
                 'last_name' => $profile['last_name'],
                 'first_name' => $profile['first_name'],
                 'middle_name' => $profile['middle_name'],
+                'personnel_type' => $profile['personnel_type'],
                 'plantilla_item_number' => $profile['plantilla_item_number'],
                 'position' => $profile['position'],
                 'salary_grade' => $profile['salary_grade'],
@@ -95,7 +98,8 @@ try {
                 'date_last_promotion' => $profile['date_last_promotion'],
                 'deped_email' => $profile['deped_email'],
                 'username' => $profile['username'],
-                'role_name' => $profile['role_name']
+                'role_name' => $profile['role_name'],
+                'is_active' => (int) $profile['is_active']
             ]
         ]
     ]);

@@ -110,6 +110,8 @@ try {
             $creditTypeLabel = 'Local';
         } elseif ($rawCreditType === 'NATIONAL' || $creditTypeId === 2) {
             $creditTypeLabel = 'National';
+        } elseif ($rawCreditType === 'WELLNESS' || $creditTypeId === 3) {
+            $creditTypeLabel = 'Wellness';
         } elseif ($rawCreditType !== '') {
             $creditTypeLabel = ucfirst(strtolower($rawCreditType));
         } else {
