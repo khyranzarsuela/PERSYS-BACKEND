@@ -40,11 +40,70 @@ final class ProfileEditRequestStore
 
     public function __construct(?string $storageDir = null)
     {
-        $this->storageDir   = $storageDir ?? (__DIR__ . DIRECTORY_SEPARATOR . 'storage');
+        $primaryDir = $storageDir ?? (__DIR__ . DIRECTORY_SEPARATOR . 'storage');
+        $resolvedDir = $this->resolveWritableStorageDir($primaryDir);
+
+        $this->storageDir   = $resolvedDir;
         $this->jsonFilePath = $this->storageDir . DIRECTORY_SEPARATOR . 'profile_edit_requests.json';
         $this->lockFilePath = $this->storageDir . DIRECTORY_SEPARATOR . 'profile_edit_requests.lock';
 
         $this->ensureInitialized();
+    }
+
+    /**
+     * Ensure the storage directory and lock/json files are writable by the PHP worker process
+     * (e.g. www-data on Render/Linux Docker). If the repo storage/ folder is read-only,
+     * transparently fall back to sys_get_temp_dir()/persys_storage while preserving seed data.
+     */
+    private function resolveWritableStorageDir(string $primaryDir): string
+    {
+        if (!is_dir($primaryDir)) {
+            @mkdir($primaryDir, 0775, true);
+        }
+
+        if (is_dir($primaryDir)) {
+            @chmod($primaryDir, 0775);
+            $testLock = $primaryDir . DIRECTORY_SEPARATOR . 'profile_edit_requests.lock';
+            $testJson = $primaryDir . DIRECTORY_SEPARATOR . 'profile_edit_requests.json';
+
+            if (file_exists($testLock)) {
+                @chmod($testLock, 0664);
+            }
+            if (file_exists($testJson)) {
+                @chmod($testJson, 0664);
+            }
+
+            $fp = @fopen($testLock, 'c+');
+            $jsonWritable = !file_exists($testJson)
+                ? is_writable($primaryDir)
+                : (is_writable($testJson) && is_writable($primaryDir));
+
+            if ($fp !== false && $jsonWritable) {
+                @fclose($fp);
+                return $primaryDir;
+            }
+            if ($fp !== false) {
+                @fclose($fp);
+            }
+        }
+
+        // Fallback to OS temp storage directory if container repo directory is read-only
+        $fallbackDir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'persys_storage';
+        if (!is_dir($fallbackDir)) {
+            @mkdir($fallbackDir, 0775, true);
+        }
+
+        $primaryJson  = $primaryDir . DIRECTORY_SEPARATOR . 'profile_edit_requests.json';
+        $fallbackJson = $fallbackDir . DIRECTORY_SEPARATOR . 'profile_edit_requests.json';
+
+        if (!file_exists($fallbackJson) && file_exists($primaryJson) && is_readable($primaryJson)) {
+            $seedContent = @file_get_contents($primaryJson);
+            if (is_string($seedContent) && trim($seedContent) !== '') {
+                @file_put_contents($fallbackJson, $seedContent);
+            }
+        }
+
+        return $fallbackDir;
     }
 
     /**
