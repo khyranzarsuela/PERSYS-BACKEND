@@ -541,3 +541,64 @@ HTML;
 
     return true;
 }
+
+/**
+ * Send a 6-digit Forgot Password OTP synchronously via Gmail SMTP.
+ * Does NOT queue for later retry because OTPs are interactive and expire in 10 minutes;
+ * if offline or SMTP fails, returns `['success' => false, 'error' => ...]` so the caller
+ * can clean up the JSON OTP entry and display a friendly offline error.
+ *
+ * @return array{success: bool, error: ?string}
+ */
+function send_forgot_password_otp_email(
+    string $recipientEmail,
+    string $recipientName,
+    string $username,
+    string $otpCode
+): array {
+    $recipientEmail = trim($recipientEmail);
+    if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
+        return [
+            'success' => false,
+            'error'   => 'Recipient does not have a valid DepEd email address.'
+        ];
+    }
+
+    $greetingName = trim($recipientName) !== '' ? trim($recipientName) : ($username ?: 'PERSYS User');
+    $subject = 'Your Password Reset Verification Code (OTP) – PERSYS';
+
+    $bodyText =
+        "Hello {$greetingName},\n\n" .
+        "We received a request to reset the password for your PERSYS account (Username: {$username}).\n\n" .
+        "Your 6-digit verification code is:\n\n" .
+        "    {$otpCode}\n\n" .
+        "This code is valid for 10 minutes. Do not share this code with anyone.\n" .
+        "If you did not request a password reset, you can safely ignore this email.\n\n" .
+        "Thank you,\n" .
+        "PERSYS – Personnel Information Management System";
+
+    $safeName = htmlspecialchars($greetingName, ENT_QUOTES, 'UTF-8');
+    $safeUser = htmlspecialchars($username, ENT_QUOTES, 'UTF-8');
+    $safeOtp  = htmlspecialchars($otpCode, ENT_QUOTES, 'UTF-8');
+
+    $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 18px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Password Reset Verification Code</h2>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>We received a request to reset the password for your PERSYS account (Username: <strong>{$safeUser}</strong>).</p>
+    <p style="margin-bottom: 8px;">Enter the 6-digit verification code below to continue:</p>
+    <div style="margin: 16px 0; padding: 16px 20px; background: #f5f0ff; border: 2px dashed #6B0FBA; border-radius: 10px; text-align: center;">
+      <span style="font-size: 28px; font-weight: 800; letter-spacing: 8px; color: #2D0057; font-family: 'Courier New', monospace;">{$safeOtp}</span>
+    </div>
+    <p style="font-size: 13px; color: #4b5563;">This code will expire in <strong>10 minutes</strong>. For your security, never share this code with anyone.</p>
+    <p style="font-size: 13px; color: #6b7280;">If you did not request a password reset, you may safely ignore this email.</p>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+    return send_raw_smtp_email($recipientEmail, $subject, $bodyHtml, $bodyText);
+}
