@@ -26,6 +26,7 @@ start_app_session();
 try {
     // Require logged-in Admin currently in the Admin view.
     require_view_json(VIEW_ADMIN);
+    require_principal_feature_json('can_view_accounts_subtab', 'Account management is disabled for Principal accounts.');
 
     $rawBody = file_get_contents('php://input');
     $input = json_decode($rawBody ?: '', true);

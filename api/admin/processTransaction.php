@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/mailer.php';
+require_once dirname(__DIR__, 2) . '/GoogleCalendarService.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -72,6 +74,11 @@ try {
         SELECT
             lr.*,
             e.employee_id,
+            e.first_name,
+            e.middle_name,
+            e.last_name,
+            e.deped_email,
+            e.personnel_type,
             lt.leave_type_name
         FROM leave_requests lr
         INNER JOIN employees e  ON e.employee_id  = lr.employee_id
@@ -112,6 +119,34 @@ try {
         }
 
         $pdo->commit();
+
+        // If the leave previously had a Google Calendar event, remove/cancel it non-blockingly
+        if (!empty($request['google_event_id'])) {
+            try {
+                (new GoogleCalendarService($pdo))->syncLeaveCancellation($request);
+            } catch (Throwable $calErr) {
+                error_log('PERSYS calendar cancellation sync error: ' . $calErr->getMessage());
+            }
+        }
+
+        // Enqueue asynchronous leave rejection notice into email_queue
+        $empFullName = trim(implode(' ', array_filter([
+            trim((string) ($request['first_name'] ?? '')),
+            trim((string) ($request['middle_name'] ?? '')),
+            trim((string) ($request['last_name'] ?? ''))
+        ])));
+        enqueue_leave_status_email(
+            (string) ($request['deped_email'] ?? ''),
+            $empFullName,
+            (string) ($request['request_number'] ?? ('#' . $requestId)),
+            (string) ($request['leave_type_name'] ?? 'Leave'),
+            date('Y-m-d', strtotime((string) $request['start_datetime'])),
+            date('Y-m-d', strtotime((string) $request['end_datetime'])),
+            (float) ($request['total_leave_days'] ?? 0),
+            'Rejected',
+            null
+        );
+
         send_process_json(200, [
             'success' => true,
             'status'  => 'Rejected',
@@ -120,6 +155,19 @@ try {
     }
 
     // ── APPROVAL ─────────────────────────────────────────────
+
+    // Rule: Non-Teaching personnel have no National service credits (always 0, no deduction allowed)
+    $empPersonnelType = trim((string) ($request['personnel_type'] ?? ''));
+    if (
+        (strcasecmp($empPersonnelType, 'Non-Teaching') === 0 || strcasecmp($empPersonnelType, 'Non Teaching') === 0) &&
+        (int) $creditTypeId === 2
+    ) {
+        $pdo->rollBack();
+        send_process_json(422, [
+            'success' => false,
+            'message' => 'Non-Teaching personnel do not have National service credits. Please deduct from Local or Wellness.'
+        ]);
+    }
 
     // Lock the employee row to serialize credit-balance changes.
     $stmt = $pdo->prepare(
@@ -207,6 +255,35 @@ try {
     ]);
 
     $pdo->commit();
+
+    // Sync approved leave request to Global Read-Only Google Calendar (offline-resilient)
+    $calendarSyncResult = null;
+    try {
+        $calService = new GoogleCalendarService($pdo);
+        $calendarSyncResult = $calService->syncLeaveApproval((int) $requestId);
+    } catch (Throwable $calErr) {
+        error_log('PERSYS calendar approval sync error: ' . $calErr->getMessage());
+    }
+
+    // Enqueue asynchronous leave approval notice into email_queue
+    $poolNames = [1 => 'Local', 2 => 'National', 3 => 'Wellness'];
+    $poolLabel = $poolNames[(int) $creditTypeId] ?? 'Service Credits';
+    $empFullName = trim(implode(' ', array_filter([
+        trim((string) ($request['first_name'] ?? '')),
+        trim((string) ($request['middle_name'] ?? '')),
+        trim((string) ($request['last_name'] ?? ''))
+    ])));
+    enqueue_leave_status_email(
+        (string) ($request['deped_email'] ?? ''),
+        $empFullName,
+        (string) ($request['request_number'] ?? ('#' . $requestId)),
+        (string) ($request['leave_type_name'] ?? 'Leave'),
+        date('Y-m-d', strtotime((string) $request['start_datetime'])),
+        date('Y-m-d', strtotime((string) $request['end_datetime'])),
+        $leaveDays,
+        'Approved',
+        $poolLabel
+    );
 
     send_process_json(200, [
         'success'           => true,

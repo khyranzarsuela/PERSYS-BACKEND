@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/JobManager.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -30,6 +31,10 @@ require_view_json(VIEW_ADMIN);
 
 try {
     $pdo = db();
+    JobManager::ensureSchema($pdo);
+
+    $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
+    $archiveWhereSql = $includeArchived ? '' : 'WHERE COALESCE(lr.is_archived, 0) = 0';
 
     $stmt = $pdo->query("
         SELECT
@@ -44,6 +49,8 @@ try {
             lr.credit_type_id,
             lr.reviewed_by,
             lr.reviewed_at,
+            COALESCE(lr.is_archived, 0) AS is_archived,
+            lr.archived_at,
 
             CONCAT(
                 reviewer_emp.first_name, ' ',
@@ -64,18 +71,22 @@ try {
                   AND sct2.credit_type_id = 1
             ), 0) AS local_balance,
 
-            COALESCE((
-                SELECT SUM(
-                    CASE
-                        WHEN sct2.transaction_type = 'EARNED'   THEN  sct2.credit_amount
-                        WHEN sct2.transaction_type = 'DEDUCTED' THEN -sct2.credit_amount
-                        ELSE 0
-                    END
-                )
-                FROM service_credit_transactions sct2
-                WHERE sct2.employee_id = lr.employee_id
-                  AND sct2.credit_type_id = 2
-            ), 0) AS national_balance,
+            CASE
+                WHEN LOWER(TRIM(COALESCE(e.personnel_type, ''))) IN ('non-teaching', 'non teaching')
+                THEN 0
+                ELSE COALESCE((
+                    SELECT SUM(
+                        CASE
+                            WHEN sct2.transaction_type = 'EARNED'   THEN  sct2.credit_amount
+                            WHEN sct2.transaction_type = 'DEDUCTED' THEN -sct2.credit_amount
+                            ELSE 0
+                        END
+                    )
+                    FROM service_credit_transactions sct2
+                    WHERE sct2.employee_id = lr.employee_id
+                      AND sct2.credit_type_id = 2
+                ), 0)
+            END AS national_balance,
 
             COALESCE((
                 SELECT SUM(
@@ -96,6 +107,7 @@ try {
             e.middle_name,
             e.last_name,
             e.position,
+            e.personnel_type,
 
             lt.leave_type_name,
             sct.credit_type_name
@@ -111,6 +123,7 @@ try {
             ON reviewer_account.account_id = lr.reviewed_by
         LEFT JOIN employees AS reviewer_emp
             ON reviewer_emp.employee_id = reviewer_account.employee_id
+        {$archiveWhereSql}
 
         ORDER BY
             CASE WHEN lr.status = 'Pending' THEN 0 ELSE 1 END,
@@ -125,7 +138,7 @@ try {
         'data'    => [
             'admin'    => [
                 'username'  => $_SESSION['username'],
-                'role_name' => $_SESSION['role_name'],
+                'role_name' => display_role_name(),
             ],
             'requests' => $requests,
         ]

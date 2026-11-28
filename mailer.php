@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/database.php';
 require_once __DIR__ . '/vendor/autoload.php';
 
 use PHPMailer\PHPMailer\PHPMailer;
@@ -81,20 +82,125 @@ function persys_env(string $key, string $default = ''): string
 }
 
 /**
- * Send the Service Credits Updated notification email to a single employee.
- * Logs any failure and returns false instead of throwing so batch processing continues.
+ * Ensure the `email_queue` table exists in MySQL before enqueueing or processing.
  */
-function send_service_credit_update_email(string $recipientEmail, string $recipientName = ''): bool
+function ensure_email_queue_table(?PDO $pdo = null): void
 {
+    static $ensured = false;
+    if ($ensured) {
+        return;
+    }
+
+    $pdo = $pdo ?? db();
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS email_queue (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            recipient_email VARCHAR(255) NOT NULL,
+            subject VARCHAR(255) NOT NULL,
+            body_html MEDIUMTEXT NULL,
+            body_text MEDIUMTEXT NULL,
+            status ENUM('pending', 'processing', 'sent', 'failed') NOT NULL DEFAULT 'pending',
+            attempts INT NOT NULL DEFAULT 0,
+            max_attempts INT NOT NULL DEFAULT 5,
+            last_error TEXT NULL,
+            next_retry_at DATETIME NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            sent_at DATETIME NULL,
+            INDEX idx_email_queue_worker (status, next_retry_at, id),
+            INDEX idx_email_queue_created (created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+    $ensured = true;
+}
+
+/**
+ * Enqueue an email into `email_queue` so HTTP requests never block on synchronous SMTP calls.
+ * Returns the inserted queue ID on success, or null if skipped/invalid.
+ */
+function enqueueEmail(
+    string $recipientEmail,
+    string $subject,
+    ?string $bodyHtml = null,
+    ?string $bodyText = null,
+    int $maxAttempts = 5
+): ?int {
+    $recipientEmail = trim($recipientEmail);
+    $subject = trim($subject);
+
+    if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
+        error_log(sprintf('PERSYS EmailQueue: Skipped invalid email address "%s".', $recipientEmail));
+        return null;
+    }
+
+    if ($subject === '') {
+        $subject = 'PERSYS Notification';
+    }
+
+    if (($bodyHtml === null || trim($bodyHtml) === '') && ($bodyText === null || trim($bodyText) === '')) {
+        error_log(sprintf('PERSYS EmailQueue: Skipped empty email body for "%s".', $recipientEmail));
+        return null;
+    }
+
+    if ($bodyText === null || trim($bodyText) === '') {
+        $bodyText = trim(strip_tags((string) $bodyHtml));
+    }
+
+    $maxAttempts = max(1, min(10, $maxAttempts));
+
+    try {
+        $pdo = db();
+        ensure_email_queue_table($pdo);
+
+        $stmt = $pdo->prepare("
+            INSERT INTO email_queue (
+                recipient_email,
+                subject,
+                body_html,
+                body_text,
+                status,
+                attempts,
+                max_attempts,
+                last_error,
+                next_retry_at,
+                created_at,
+                sent_at
+            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NOW(), NULL)
+        ");
+
+        $stmt->execute([
+            $recipientEmail,
+            $subject,
+            $bodyHtml,
+            $bodyText,
+            $maxAttempts
+        ]);
+
+        return (int) $pdo->lastInsertId();
+    } catch (Throwable $e) {
+        error_log(sprintf('PERSYS EmailQueue insert error for "%s": %s', $recipientEmail, $e->getMessage()));
+        return null;
+    }
+}
+
+/**
+ * Low-level synchronous SMTP dispatch used by Job 3 (Email Queue & Auto-Retry Worker).
+ *
+ * @return array{success: bool, error: ?string}
+ */
+function send_raw_smtp_email(
+    string $recipientEmail,
+    string $subject,
+    ?string $bodyHtml = null,
+    ?string $bodyText = null,
+    string $recipientName = ''
+): array {
     $recipientEmail = trim($recipientEmail);
 
     if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
-        error_log(sprintf(
-            'PERSYS Mailer: Skipped invalid or missing email address "%s" for employee "%s".',
-            $recipientEmail,
-            $recipientName
-        ));
-        return false;
+        return [
+            'success' => false,
+            'error'   => sprintf('Invalid recipient email address "%s".', $recipientEmail)
+        ];
     }
 
     $smtpHost = persys_env('SMTP_HOST');
@@ -107,11 +213,10 @@ function send_service_credit_update_email(string $recipientEmail, string $recipi
     );
 
     if ($smtpHost === '' || $smtpPort <= 0 || $smtpUsername === '' || $smtpPassword === '') {
-        error_log(sprintf(
-            'PERSYS Mailer: SMTP credentials are not configured in .env. Could not send email to "%s".',
-            $recipientEmail
-        ));
-        return false;
+        return [
+            'success' => false,
+            'error'   => 'SMTP credentials (SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD) are not configured.'
+        ];
     }
 
     try {
@@ -122,6 +227,7 @@ function send_service_credit_update_email(string $recipientEmail, string $recipi
         $mail->SMTPAuth = true;
         $mail->Username = $smtpUsername;
         $mail->Password = $smtpPassword;
+        $mail->Timeout = 15;
         $mail->SMTPSecure = ($smtpPort === 465)
             ? PHPMailer::ENCRYPTION_SMTPS
             : PHPMailer::ENCRYPTION_STARTTLS;
@@ -129,30 +235,197 @@ function send_service_credit_update_email(string $recipientEmail, string $recipi
 
         $mail->setFrom($smtpUsername, $smtpFromName);
         $mail->addAddress($recipientEmail, $recipientName);
+        $mail->Subject = $subject;
 
-        $mail->isHTML(false);
-        $mail->Subject = 'Service Credits Updated – PERSYS';
-        $mail->Body =
-            "Hello!\n" .
-            "Good news! Your Service Credits have been successfully updated. Your newly added service credits are now reflected in your account.\n\n" .
-            "You can now log in to your PERSYS account and check your updated Service Credits balance.\n\n" .
-            "Thank you!\n" .
-            "PERSYS – Personnel Information Management System";
+        $hasHtml = $bodyHtml !== null && trim($bodyHtml) !== '';
+        if ($hasHtml) {
+            $mail->isHTML(true);
+            $mail->Body = $bodyHtml;
+            $mail->AltBody = ($bodyText !== null && trim($bodyText) !== '')
+                ? $bodyText
+                : trim(strip_tags($bodyHtml));
+        } else {
+            $mail->isHTML(false);
+            $mail->Body = (string) $bodyText;
+        }
 
-        return $mail->send();
+        $sent = $mail->send();
+        return [
+            'success' => (bool) $sent,
+            'error'   => $sent ? null : 'PHPMailer returned false.'
+        ];
     } catch (PHPMailerException $e) {
-        error_log(sprintf(
-            'PERSYS Mailer PHPMailerException for "%s": %s',
-            $recipientEmail,
-            $e->getMessage()
-        ));
-        return false;
+        error_log(sprintf('PERSYS Mailer PHPMailerException for "%s": %s', $recipientEmail, $e->getMessage()));
+        return [
+            'success' => false,
+            'error'   => $e->getMessage()
+        ];
     } catch (Throwable $e) {
-        error_log(sprintf(
-            'PERSYS Mailer Error for "%s": %s',
-            $recipientEmail,
-            $e->getMessage()
-        ));
+        error_log(sprintf('PERSYS Mailer Error for "%s": %s', $recipientEmail, $e->getMessage()));
+        return [
+            'success' => false,
+            'error'   => $e->getMessage()
+        ];
+    }
+}
+
+/**
+ * Enqueue the Service Credits Updated notification email for an employee.
+ * Replaces blocking SMTP calls during bulk/manual service credit posting.
+ */
+function send_service_credit_update_email(string $recipientEmail, string $recipientName = ''): bool
+{
+    $recipientEmail = trim($recipientEmail);
+    $greetingName = trim($recipientName) !== '' ? trim($recipientName) : 'Employee';
+
+    $subject = 'Service Credits Updated – PERSYS';
+    $bodyText =
+        "Hello {$greetingName}!\n\n" .
+        "Good news! Your Service Credits have been successfully updated. Your newly added service credits are now reflected in your account.\n\n" .
+        "You can now log in to your PERSYS account and check your updated Service Credits balance.\n\n" .
+        "Thank you!\n" .
+        "PERSYS – Personnel Information Management System";
+
+    $safeName = htmlspecialchars($greetingName, ENT_QUOTES, 'UTF-8');
+    $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 18px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Service Credits Updated</h2>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>Good news! Your Service Credits have been successfully updated. Your newly added service credits are now reflected in your account.</p>
+    <p>You can now log in to your PERSYS account and check your updated Service Credits balance.</p>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+    $queueId = enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText);
+    return $queueId !== null;
+}
+
+/**
+ * Enqueue a Leave Request status notification email (Approved or Disapproved/Rejected).
+ */
+function enqueue_leave_status_email(
+    string $recipientEmail,
+    string $recipientName,
+    string $requestNumber,
+    string $leaveType,
+    string $startDate,
+    string $endDate,
+    float $totalDays,
+    string $status,
+    ?string $creditPool = null
+): bool {
+    $recipientEmail = trim($recipientEmail);
+    if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
         return false;
     }
+
+    $isApproved = strcasecmp($status, 'Approved') === 0;
+    $displayStatus = $isApproved ? 'Approved' : 'Disapproved';
+    $greetingName = trim($recipientName) !== '' ? trim($recipientName) : 'Employee';
+    $daysFmt = number_format($totalDays, 2);
+    $dateRange = ($startDate === $endDate) ? $startDate : "{$startDate} to {$endDate}";
+
+    $subject = "Leave Request {$displayStatus} ({$requestNumber}) – PERSYS";
+
+    $poolNoteText = ($isApproved && $creditPool !== null && trim($creditPool) !== '')
+        ? "Deducted From: {$creditPool} Service Credits ({$daysFmt} day(s))\n"
+        : '';
+
+    $bodyText =
+        "Hello {$greetingName},\n\n" .
+        "Your leave request ({$requestNumber}) has been reviewed and marked as {$displayStatus}.\n\n" .
+        "Leave Type: {$leaveType}\n" .
+        "Inclusive Dates: {$dateRange}\n" .
+        "Total Days: {$daysFmt}\n" .
+        $poolNoteText . "\n" .
+        "Please log in to PERSYS to view your leave request details.\n\n" .
+        "Thank you,\n" .
+        "PERSYS – Personnel Information Management System";
+
+    $safeName   = htmlspecialchars($greetingName, ENT_QUOTES, 'UTF-8');
+    $safeReqNo  = htmlspecialchars($requestNumber, ENT_QUOTES, 'UTF-8');
+    $safeType   = htmlspecialchars($leaveType, ENT_QUOTES, 'UTF-8');
+    $safeDates  = htmlspecialchars($dateRange, ENT_QUOTES, 'UTF-8');
+    $statusColor = $isApproved ? '#166534' : '#991B1B';
+    $statusBg    = $isApproved ? '#DCFCE7' : '#FEE2E2';
+    $poolHtml = ($isApproved && $creditPool !== null && trim($creditPool) !== '')
+        ? '<tr><td style="padding: 6px 0; color: #6b7280;">Deducted From:</td><td style="padding: 6px 0; font-weight: 700;">' .
+          htmlspecialchars($creditPool, ENT_QUOTES, 'UTF-8') . " ({$daysFmt} day(s))</td></tr>"
+        : '';
+
+    $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 18px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Leave Request {$displayStatus}</h2>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>Your leave request <strong>{$safeReqNo}</strong> has been reviewed by an administrator:</p>
+    <p>
+      <span style="display: inline-block; padding: 4px 12px; border-radius: 999px; font-weight: 700; font-size: 13px; background: {$statusBg}; color: {$statusColor};">
+        {$displayStatus}
+      </span>
+    </p>
+    <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin: 14px 0;">
+      <tr><td style="padding: 6px 0; color: #6b7280; width: 140px;">Leave Type:</td><td style="padding: 6px 0; font-weight: 700;">{$safeType}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Inclusive Dates:</td><td style="padding: 6px 0; font-weight: 700;">{$safeDates}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Total Days:</td><td style="padding: 6px 0; font-weight: 700;">{$daysFmt}</td></tr>
+      {$poolHtml}
+    </table>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+    return enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText) !== null;
+}
+
+/**
+ * Enqueue a Password / Account Reset email notification.
+ */
+function enqueue_password_reset_email(
+    string $recipientEmail,
+    string $recipientName,
+    string $username,
+    string $noticeMessage = 'Your PERSYS account credentials have been updated by the administrator.'
+): bool {
+    $recipientEmail = trim($recipientEmail);
+    if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+
+    $greetingName = trim($recipientName) !== '' ? trim($recipientName) : 'Employee';
+    $subject = 'Account Security Notice – PERSYS';
+    $bodyText =
+        "Hello {$greetingName},\n\n" .
+        "{$noticeMessage}\n" .
+        "Account Username: {$username}\n\n" .
+        "If you did not request this action, please contact your school PERSYS administrator immediately.\n\n" .
+        "Thank you,\n" .
+        "PERSYS – Personnel Information Management System";
+
+    $safeName = htmlspecialchars($greetingName, ENT_QUOTES, 'UTF-8');
+    $safeUser = htmlspecialchars($username, ENT_QUOTES, 'UTF-8');
+    $safeMsg  = htmlspecialchars($noticeMessage, ENT_QUOTES, 'UTF-8');
+
+    $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 18px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Account Security Notice</h2>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>{$safeMsg}</p>
+    <p><strong>Username:</strong> {$safeUser}</p>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+    return enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText) !== null;
 }

@@ -98,7 +98,7 @@ try {
                 'date_last_promotion' => $profile['date_last_promotion'],
                 'deped_email' => $profile['deped_email'],
                 'username' => $profile['username'],
-                'role_name' => $profile['role_name'],
+                'role_name' => display_role_name(),
                 'is_active' => (int) $profile['is_active']
             ]
         ]

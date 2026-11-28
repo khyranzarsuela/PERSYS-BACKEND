@@ -49,10 +49,10 @@ COPY . .
 # Use the environment-based database configuration on Render
 COPY database.render.php /var/www/html/database.php
 
-# Ensure local JSON storage directory and files are writable by Apache (www-data)
-RUN mkdir -p /var/www/html/storage \
-    && chown -R www-data:www-data /var/www/html/storage \
-    && chmod -R u+rwX,g+rwX /var/www/html/storage
+# Ensure local JSON storage, calendar cache, and backups directories are writable by Apache (www-data)
+RUN mkdir -p /var/www/html/storage /var/www/html/storage/job_locks /var/www/html/storage/calendar_cache /var/www/html/storage/keys /var/www/html/backups \
+    && chown -R www-data:www-data /var/www/html/storage /var/www/html/backups \
+    && chmod -R u+rwX,g+rwX /var/www/html/storage /var/www/html/backups
 
 # Configure Apache to listen on Render's port
 RUN sed -i 's/Listen 80/Listen 10000/' /etc/apache2/ports.conf \

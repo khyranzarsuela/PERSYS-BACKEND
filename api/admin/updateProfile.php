@@ -43,6 +43,13 @@ try {
     // Only the admin view can access this endpoint.
     require_view_json(VIEW_ADMIN);
 
+    if (is_principal_admin() && !empty(get_principal_feature_flags()['profile_media_only'])) {
+        send_update_profile_json(403, [
+            'success' => false,
+            'message' => 'For Principal accounts, only Profile Picture and Banner uploads are editable here. Please use "Request Edit Profile" on your Dashboard to request record changes.'
+        ]);
+    }
+
     $employeeId = (int) ($_SESSION['employee_id'] ?? 0);
     $accountId  = (int) ($_SESSION['account_id'] ?? 0);
 

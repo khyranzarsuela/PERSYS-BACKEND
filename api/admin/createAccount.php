@@ -25,6 +25,7 @@ try {
 
     // Only the admin view can access this endpoint.
     require_view_json(VIEW_ADMIN);
+    require_principal_feature_json('can_view_accounts_subtab', 'Account management is disabled for Principal accounts.');
 
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
         header('Allow: POST');

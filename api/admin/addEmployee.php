@@ -41,6 +41,7 @@ try {
 
     // Only the admin view can access this endpoint.
     require_view_json(VIEW_ADMIN);
+    require_principal_feature_json('can_edit_employees', 'Adding employees is disabled for Principal accounts.');
 
     // Accept the existing HTML form fields.
     $fields = [

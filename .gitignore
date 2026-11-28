@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+storage/keys/google-service-account.json
+google-service-account.json
 
 # Local database configuration
 /database.php
@@ -9,9 +11,11 @@
 # Composer dependencies
 /vendor/
 
-# Uploaded files and temporary storage
+# Uploaded files, backups, and temporary storage
 /uploads/
 /storage/uploads/
+/storage/job_locks/
+/backups/
 /tmp/
 
 # Database dumps

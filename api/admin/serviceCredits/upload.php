@@ -44,6 +44,7 @@ if (!is_logged_in()) {
 
 // Only the admin view can access this endpoint.
 require_view_json(VIEW_ADMIN);
+require_principal_feature_json('can_upload_service_credits', 'Service credit uploads are disabled for Principal accounts.');
 
 /*
 |--------------------------------------------------------------------------
@@ -346,7 +347,8 @@ try {
             employee_number,
             last_name,
             first_name,
-            middle_name
+            middle_name,
+            personnel_type
         FROM employees
     ");
 
@@ -566,10 +568,11 @@ try {
 
             if (
                 $natureOfServiceCredits !== 'LOCAL' &&
-                $natureOfServiceCredits !== 'NATIONAL'
+                $natureOfServiceCredits !== 'NATIONAL' &&
+                $natureOfServiceCredits !== 'WELLNESS'
             ) {
 
-                $errors[] = 'Nature of service credit must be LOCAL or NATIONAL.';
+                $errors[] = 'Nature of service credit must be LOCAL, NATIONAL, or WELLNESS.';
 
             } else {
 
@@ -579,9 +582,29 @@ try {
 
                     $creditTypeId = (int) $creditTypes[$creditTypeKey]['credit_type_id'];
 
+                } elseif ($natureOfServiceCredits === 'WELLNESS') {
+                    $creditTypeId = 3;
                 } else {
 
                     $errors[] = 'The service credit type does not exist in the system.';
+                }
+
+                // Rule 1: Non-Teaching personnel cannot receive NATIONAL service credits (National is always 0)
+                if (
+                    $natureOfServiceCredits === 'NATIONAL' &&
+                    isset($employees[$employeeKey]) &&
+                    strcasecmp(trim((string) ($employees[$employeeKey]['personnel_type'] ?? '')), 'Non-Teaching') === 0
+                ) {
+                    $errors[] = 'Non-Teaching personnel cannot receive National service credits.';
+                }
+
+                // Rule 2: Wellness service credits max 5.00 credits per year
+                if (
+                    $natureOfServiceCredits === 'WELLNESS' &&
+                    is_numeric($numberOfServiceCredits) &&
+                    (float) $numberOfServiceCredits > 5.0
+                ) {
+                    $errors[] = 'Wellness service credits cannot exceed 5.00 credits per year.';
                 }
             }
         }

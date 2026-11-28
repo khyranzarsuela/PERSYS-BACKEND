@@ -74,6 +74,15 @@ try {
     $stmtSC->execute([$empId, 2]);
     $nationalBalance = (float) $stmtSC->fetchColumn();
 
+    $stmtSC->execute([$empId, 3]);
+    $wellnessBalance = (float) $stmtSC->fetchColumn();
+
+    // Non-Teaching personnel always have 0.00 National credits
+    $pType = (string) (current_personnel_type() ?? '');
+    if (strcasecmp(trim($pType), 'Non-Teaching') === 0 || strcasecmp(trim($pType), 'Non Teaching') === 0) {
+        $nationalBalance = 0.0;
+    }
+
     // --- 5 most recent leave requests for this employee ---
     $stmtRecent = $pdo->prepare(
         "SELECT
@@ -107,6 +116,7 @@ try {
             'service_credits' => [
                 'local'    => $localBalance,
                 'national' => $nationalBalance,
+                'wellness' => $wellnessBalance,
             ],
             'recent_leave_requests' => $recentLeaves,
         ]

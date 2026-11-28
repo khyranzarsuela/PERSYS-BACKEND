@@ -41,12 +41,15 @@ try {
             'role_name' => $_SESSION['role_name'],
             'username' => $_SESSION['username'],
 
-            // Switch Account
+            // Switch Account & Principal Feature Flags
             'active_view' => get_active_view(),
             'allowed_views' => allowed_views(),
             'can_switch' => can_switch_view(),
             'display_role_name' => display_role_name(),
-            'personnel_type' => current_personnel_type()
+            'personnel_type' => current_personnel_type(),
+            'position' => current_employee_position(),
+            'is_principal' => is_principal_admin(),
+            'principal_features' => get_principal_feature_flags()
         ]
     ]);
 

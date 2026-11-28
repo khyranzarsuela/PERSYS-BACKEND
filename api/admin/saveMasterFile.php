@@ -4,6 +4,7 @@ require_once dirname(__DIR__, 2) . '/database.php';
 
 start_app_session();
 require_admin();
+require_principal_feature_json('can_edit_employees', 'Master File Upload is disabled for Principal accounts.');
 
 header('Content-Type: application/json');
 

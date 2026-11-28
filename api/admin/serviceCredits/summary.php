@@ -2,6 +2,7 @@
 
 require_once dirname(__DIR__, 3) . '/database.php';
 require_once dirname(__DIR__, 3) . '/session.php';
+require_once dirname(__DIR__, 3) . '/JobManager.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -53,6 +54,9 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 try {
 
     $pdo = db();
+    JobManager::ensureSchema($pdo);
+
+    $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
 
     $employeeId = (int) $_SESSION['employee_id'];
 
@@ -141,6 +145,8 @@ try {
     |--------------------------------------------------------------------------
     */
 
+    $batchArchiveWhere = $includeArchived ? '' : 'WHERE COALESCE(b.is_archived, 0) = 0';
+
     $historyStatement = $pdo->query("
         SELECT
             b.upload_batch_id,
@@ -148,6 +154,8 @@ try {
             b.uploaded_at,
             b.status,
             b.posted_at,
+            COALESCE(b.is_archived, 0) AS is_archived,
+            b.archived_at,
 
             CONCAT(
                 e.first_name,
@@ -168,12 +176,16 @@ try {
         LEFT JOIN service_credit_transactions t
             ON t.upload_batch_id = b.upload_batch_id
 
+        {$batchArchiveWhere}
+
         GROUP BY
             b.upload_batch_id,
             b.file_name,
             b.uploaded_at,
             b.status,
             b.posted_at,
+            b.is_archived,
+            b.archived_at,
             e.first_name,
             e.last_name
 
@@ -195,6 +207,7 @@ try {
         SELECT
             employee_id,
             employee_number,
+            personnel_type,
             CONCAT(
                 last_name,
                 ', ',
@@ -307,12 +320,20 @@ try {
         $usedWellness   = (float) $rec['used_wellness'];
 
         $rawRole = trim((string) ($rec['personnel_type'] ?? ''));
+        $isNonTeachingRole = false;
         if (strcasecmp($rawRole, 'Teaching') === 0) {
             $roleLabel = 'Teaching';
         } elseif (strcasecmp($rawRole, 'Non-Teaching') === 0 || strcasecmp($rawRole, 'Non Teaching') === 0) {
             $roleLabel = 'Non-Teaching';
+            $isNonTeachingRole = true;
         } else {
             $roleLabel = $rawRole !== '' ? $rawRole : '—';
+        }
+
+        // Rule: Non-Teaching personnel always have 0.00 National credits (no add, no deduction)
+        if ($isNonTeachingRole) {
+            $earnedNational = 0.0;
+            $usedNational   = 0.0;
         }
 
         $personnelRecords[] = [
@@ -339,6 +360,8 @@ try {
     |--------------------------------------------------------------------------
     */
 
+    $txArchiveCondition = $includeArchived ? '' : 'AND COALESCE(t.is_archived, 0) = 0';
+
     $uploadTxStmt = $pdo->query("
         SELECT
             t.transaction_id,
@@ -350,6 +373,8 @@ try {
             t.activity_end_date,
             t.credit_amount,
             t.created_at,
+            COALESCE(t.is_archived, 0) AS is_archived,
+            t.archived_at,
             b.file_name AS batch_file_name,
             b.uploaded_at AS batch_uploaded_at,
             b.status AS batch_status,
@@ -389,6 +414,7 @@ try {
         LEFT JOIN service_credit_types sct
             ON sct.credit_type_id = t.credit_type_id
         WHERE t.transaction_type = 'EARNED'
+          {$txArchiveCondition}
         ORDER BY
             COALESCE(b.uploaded_at, t.created_at) DESC,
             t.transaction_id DESC
@@ -451,6 +477,8 @@ try {
             'uploaded_by_name'    => trim((string) ($txRow['uploaded_by_name'] ?? '')) ?: 'Admin',
             'upload_type'         => $uploadTypeLabel,
             'file_name'           => $displayFileName,
+            'is_archived'         => (int) ($txRow['is_archived'] ?? 0),
+            'archived_at'         => $txRow['archived_at'] ?? null,
         ];
     }
 
@@ -466,7 +494,7 @@ try {
         'data' => [
             'admin' => [
                 'username'  => $_SESSION['username'],
-                'role_name' => $_SESSION['role_name'],
+                'role_name' => display_role_name(),
             ],
             'total_local_credits' => $totalLocalCredits,
             'total_national_credits' => $totalNationalCredits,

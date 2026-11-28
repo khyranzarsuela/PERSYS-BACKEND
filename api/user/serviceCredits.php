@@ -72,35 +72,76 @@ try {
     $stmtNational->execute([$empId]);
     $totalNationalCredits = (float) $stmtNational->fetchColumn();
 
+    // --- Wellness service credit balance (EARNED - DEDUCTED) ---
+    $stmtWellness = $pdo->prepare("
+        SELECT COALESCE(SUM(
+            CASE
+                WHEN transaction_type = 'EARNED'   THEN  credit_amount
+                WHEN transaction_type = 'DEDUCTED' THEN -credit_amount
+                ELSE 0
+            END
+        ), 0) AS total_wellness_credits
+        FROM service_credit_transactions
+        WHERE employee_id = ?
+          AND credit_type_id = 3
+    ");
+    $stmtWellness->execute([$empId]);
+    $totalWellnessCredits = (float) $stmtWellness->fetchColumn();
+
     // --- All transactions for this employee (newest first) ---
     $stmtTx = $pdo->prepare("
         SELECT
             sct.transaction_id,
+            sct.credit_type_id,
             sct.activity_name,
             sct.activity_start_date,
             sct.activity_end_date,
             sct.credit_amount,
             sct.transaction_type,
             sct.created_at,
-            sty.credit_type_name
+            COALESCE(sty.credit_type_name,
+                CASE sct.credit_type_id
+                    WHEN 1 THEN 'Local'
+                    WHEN 2 THEN 'National'
+                    WHEN 3 THEN 'Wellness'
+                    ELSE 'Service Credit'
+                END
+            ) AS credit_type_name
         FROM service_credit_transactions sct
-        INNER JOIN service_credit_types sty
+        LEFT JOIN service_credit_types sty
             ON sty.credit_type_id = sct.credit_type_id
         WHERE sct.employee_id = ?
-        ORDER BY sct.created_at DESC
+        ORDER BY sct.created_at DESC, sct.transaction_id DESC
     ");
     $stmtTx->execute([$empId]);
     $transactions = $stmtTx->fetchAll(PDO::FETCH_ASSOC);
+
+    $pType = (string) (current_personnel_type() ?? '');
+    $isNonTeaching = (
+        strcasecmp(trim($pType), 'Non-Teaching') === 0 ||
+        strcasecmp(trim($pType), 'Non Teaching') === 0
+    );
+    if ($isNonTeaching) {
+        $totalNationalCredits = 0.0;
+        $transactions = array_values(array_filter(
+            $transactions,
+            static fn(array $t): bool =>
+                strcasecmp(trim((string) ($t['credit_type_name'] ?? '')), 'National') !== 0 &&
+                (int) ($t['credit_type_id'] ?? 0) !== 2
+        ));
+    }
 
     send_user_sc_json(200, [
         'success' => true,
         'data' => [
             'user' => [
-                'username'  => $_SESSION['username'],
-                'role_name' => display_role_name(),
+                'username'       => $_SESSION['username'],
+                'role_name'      => display_role_name(),
+                'personnel_type' => $pType,
             ],
             'total_local_credits'    => $totalLocalCredits,
             'total_national_credits' => $totalNationalCredits,
+            'total_wellness_credits' => $totalWellnessCredits,
             'transactions'           => $transactions,
         ]
     ]);

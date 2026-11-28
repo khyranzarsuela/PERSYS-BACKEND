@@ -114,7 +114,7 @@ try {
         'data' => [
             'admin' => [
                 'username' => $_SESSION['username'],
-                'role_name' => $_SESSION['role_name']
+                'role_name' => display_role_name()
             ],
             'statistics' => [
                 'active_teaching' => $teachingCount,

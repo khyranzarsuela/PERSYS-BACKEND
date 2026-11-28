@@ -89,6 +89,8 @@ function validate_account_session(): bool
             a.role_id,
             a.username,
             a.is_active,
+            e.position,
+            e.personnel_type,
             r.role_name
         FROM accounts a
         INNER JOIN employees e
@@ -137,8 +139,197 @@ function validate_account_session(): bool
     // Keep non-security display information current.
     $_SESSION['username'] = $account['username'];
     $_SESSION['role_name'] = $account['role_name'];
+    $_SESSION['position'] = trim((string) ($account['position'] ?? ''));
+    $_SESSION['personnel_type'] = trim((string) ($account['personnel_type'] ?? ''));
 
     return true;
+}
+
+/* ============================================================
+ * .ENV READER & PRINCIPAL ("SUPER ADMIN") FEATURE FLAGS
+ * ============================================================ */
+
+/**
+ * Load environment variables from PERSYS-BACKEND/.env and system env.
+ *
+ * @return array<string, string>
+ */
+function session_load_dotenv(): array
+{
+    static $env = null;
+    if ($env !== null) {
+        return $env;
+    }
+
+    $env = [];
+    $envPath = __DIR__ . '/.env';
+
+    if (is_file($envPath) && is_readable($envPath)) {
+        $lines = file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (is_array($lines)) {
+            foreach ($lines as $line) {
+                $trimmed = trim($line);
+                if ($trimmed === '' || str_starts_with($trimmed, '#')) {
+                    continue;
+                }
+                $pos = strpos($trimmed, '=');
+                if ($pos === false) {
+                    continue;
+                }
+                $key = trim(substr($trimmed, 0, $pos));
+                $val = trim(substr($trimmed, $pos + 1));
+                if (
+                    strlen($val) >= 2 &&
+                    (($val[0] === '"' && $val[strlen($val) - 1] === '"') ||
+                     ($val[0] === "'" && $val[strlen($val) - 1] === "'"))
+                ) {
+                    $val = substr($val, 1, -1);
+                }
+                if ($key !== '') {
+                    $env[$key] = $val;
+                }
+            }
+        }
+    }
+
+    return $env;
+}
+
+function session_env(string $key, string $default = ''): string
+{
+    $sysVal = getenv($key);
+    if ($sysVal !== false && trim((string) $sysVal) !== '') {
+        return trim((string) $sysVal);
+    }
+    if (isset($_ENV[$key]) && trim((string) $_ENV[$key]) !== '') {
+        return trim((string) $_ENV[$key]);
+    }
+    $dotenv = session_load_dotenv();
+    if (isset($dotenv[$key]) && trim($dotenv[$key]) !== '') {
+        return trim($dotenv[$key]);
+    }
+    return $default;
+}
+
+function session_env_bool(string $key, bool $default): bool
+{
+    $raw = strtolower(session_env($key, $default ? 'true' : 'false'));
+    if (in_array($raw, ['1', 'true', 'yes', 'on'], true)) {
+        return true;
+    }
+    if (in_array($raw, ['0', 'false', 'no', 'off'], true)) {
+        return false;
+    }
+    return $default;
+}
+
+/**
+ * Return the logged-in employee's position string (from session or DB).
+ */
+function current_employee_position(): string
+{
+    if (isset($_SESSION['position']) && is_string($_SESSION['position'])) {
+        return trim($_SESSION['position']);
+    }
+
+    $empId = (int) ($_SESSION['employee_id'] ?? 0);
+    if ($empId <= 0) {
+        return '';
+    }
+
+    try {
+        $stmt = db()->prepare('SELECT position FROM employees WHERE employee_id = ? LIMIT 1');
+        $stmt->execute([$empId]);
+        $pos = trim((string) ($stmt->fetchColumn() ?: ''));
+        $_SESSION['position'] = $pos;
+        return $pos;
+    } catch (Throwable $ignore) {
+        return '';
+    }
+}
+
+/**
+ * Determine whether the currently logged-in account is an Admin whose position
+ * contains PRINCIPAL_POSITION_KEYWORD (default: "Principal") while
+ * PRINCIPAL_RESTRICTIONS_ENABLED is true.
+ */
+function is_principal_admin(): bool
+{
+    if ((int) ($_SESSION['role_id'] ?? 0) !== ADMIN_ROLE_ID) {
+        return false;
+    }
+
+    if (!session_env_bool('PRINCIPAL_RESTRICTIONS_ENABLED', true)) {
+        return false;
+    }
+
+    $keyword = session_env('PRINCIPAL_POSITION_KEYWORD', 'Principal');
+    if ($keyword === '') {
+        return false;
+    }
+
+    $position = current_employee_position();
+    return $position !== '' && stripos($position, $keyword) !== false;
+}
+
+/**
+ * Return the full set of computed feature flags for the current Admin/Principal session.
+ * For regular Admins (not Principal), all Admin capabilities are enabled and Principal-specific
+ * overrides are false.
+ *
+ * @return array<string, mixed>
+ */
+function get_principal_feature_flags(): array
+{
+    $isPrincipal = is_principal_admin();
+
+    if (!$isPrincipal) {
+        return [
+            'is_principal'                => false,
+            'sidebar_role_label'          => (string) ($_SESSION['role_name'] ?? 'Admin'),
+            'can_switch_account'          => can_switch_view(),
+            'can_view_history_tab'        => true,
+            'use_personal_dashboard'      => false,
+            'profile_media_only'          => false,
+            'can_edit_employees'          => true,
+            'can_view_accounts_subtab'    => true,
+            'can_upload_service_credits'  => true,
+            'personal_leave_request_mode' => false,
+            'show_records_in_reports'     => false,
+        ];
+    }
+
+    return [
+        'is_principal'                => true,
+        'sidebar_role_label'          => session_env('PRINCIPAL_SIDEBAR_ROLE_LABEL', 'Principal'),
+        'can_switch_account'          => session_env_bool('PRINCIPAL_CAN_SWITCH_ACCOUNT', false),
+        'can_view_history_tab'        => session_env_bool('PRINCIPAL_CAN_VIEW_HISTORY_TAB', false),
+        'use_personal_dashboard'      => session_env_bool('PRINCIPAL_USE_PERSONAL_DASHBOARD', true),
+        'profile_media_only'          => session_env_bool('PRINCIPAL_PROFILE_MEDIA_ONLY', true),
+        'can_edit_employees'          => session_env_bool('PRINCIPAL_CAN_EDIT_EMPLOYEES', false),
+        'can_view_accounts_subtab'    => session_env_bool('PRINCIPAL_CAN_VIEW_ACCOUNTS_SUBTAB', false),
+        'can_upload_service_credits'  => session_env_bool('PRINCIPAL_CAN_UPLOAD_SERVICE_CREDITS', false),
+        'personal_leave_request_mode' => session_env_bool('PRINCIPAL_PERSONAL_LEAVE_REQUEST_MODE', true),
+        'show_records_in_reports'     => session_env_bool('PRINCIPAL_SHOW_RECORDS_IN_REPORTS', true),
+    ];
+}
+
+/**
+ * Guard helper for backend Admin endpoints that can be turned off for the Principal via .env.
+ */
+function require_principal_feature_json(string $featureKey, string $deniedMessage = 'This action is disabled for your account.'): void
+{
+    if (!is_principal_admin()) {
+        return;
+    }
+
+    $flags = get_principal_feature_flags();
+    if (empty($flags[$featureKey])) {
+        session_guard_json(403, [
+            'success' => false,
+            'message' => $deniedMessage
+        ]);
+    }
 }
 
 /**
@@ -202,6 +393,10 @@ function allowed_views(): array
  */
 function can_switch_view(): bool
 {
+    if (is_principal_admin() && !session_env_bool('PRINCIPAL_CAN_SWITCH_ACCOUNT', false)) {
+        return false;
+    }
+
     return count(allowed_views()) > 1;
 }
 
@@ -306,7 +501,8 @@ function current_personnel_type(): ?string
 
 /**
  * Role label to show in the UI for the active view.
- * An admin in user view is shown as their personnel type.
+ * - Principal in admin view is shown as "Principal" (configurable via PRINCIPAL_SIDEBAR_ROLE_LABEL).
+ * - An admin in user view is shown as their personnel type.
  */
 function display_role_name(): string
 {
@@ -315,6 +511,10 @@ function display_role_name(): string
         get_active_view() === VIEW_USER
     ) {
         return current_personnel_type() ?? (string) ($_SESSION['role_name'] ?? '');
+    }
+
+    if (is_principal_admin()) {
+        return session_env('PRINCIPAL_SIDEBAR_ROLE_LABEL', 'Principal');
     }
 
     return (string) ($_SESSION['role_name'] ?? '');
@@ -356,6 +556,12 @@ function require_view_json(string $view): void
     $active = get_active_view();
 
     if ($active === $view) {
+        return;
+    }
+
+    // Allow a Principal in Admin view (or any Admin calling personal user endpoints for their own employee_id)
+    // to access VIEW_USER personal endpoints (dashboard, serviceCredits, request) without WRONG_VIEW 403.
+    if ($view === VIEW_USER && (int) ($_SESSION['role_id'] ?? 0) === ADMIN_ROLE_ID && is_principal_admin()) {
         return;
     }
 

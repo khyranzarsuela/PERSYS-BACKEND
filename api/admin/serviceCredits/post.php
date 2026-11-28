@@ -3,6 +3,7 @@
 require_once dirname(__DIR__, 3) . '/database.php';
 require_once dirname(__DIR__, 3) . '/session.php';
 require_once dirname(__DIR__, 3) . '/mailer.php';
+require_once dirname(__DIR__, 3) . '/GoogleCalendarService.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -41,6 +42,7 @@ if (!is_logged_in()) {
 
 // Only the admin view can access this endpoint.
 require_view_json(VIEW_ADMIN);
+require_principal_feature_json('can_upload_service_credits', 'Service credit uploads are disabled for Principal accounts.');
 
 /*
 |--------------------------------------------------------------------------
@@ -220,6 +222,7 @@ try {
             employee_id,
             employee_number,
             deped_email,
+            personnel_type,
             CONCAT(
                 last_name,
                 ', ',
@@ -235,6 +238,17 @@ try {
         WHERE employee_number = ?
         LIMIT 1
     ");
+
+    // Statement to check annual WELLNESS credits earned by an employee in a given calendar year (max 5.00/year)
+    $wellnessYearlyStmt = $pdo->prepare("
+        SELECT COALESCE(SUM(credit_amount), 0)
+        FROM service_credit_transactions
+        WHERE employee_id = ?
+          AND credit_type_id = ?
+          AND transaction_type = 'EARNED'
+          AND YEAR(COALESCE(activity_start_date, DATE(created_at))) = ?
+    ");
+    $batchWellnessTracker = [];
 
     /*
     |--------------------------------------------------------------------------
@@ -426,6 +440,45 @@ try {
         } elseif (!isset($creditTypeMap[$nature])) {
             $rowErrors[] =
                 "Service credit type {$nature} is not configured in the database.";
+        } elseif ($employee && count($rowErrors) === 0) {
+            $empRole = trim((string) ($employee['personnel_type'] ?? ''));
+            $isNonTeaching = (
+                strcasecmp($empRole, 'Non-Teaching') === 0 ||
+                strcasecmp($empRole, 'Non Teaching') === 0
+            );
+
+            // Rule 1: Non-Teaching personnel cannot receive NATIONAL service credits (National is always 0)
+            if ($nature === 'NATIONAL' && $isNonTeaching) {
+                $rowErrors[] =
+                    'Non-Teaching personnel cannot receive National service credits (National is always 0 for Non-Teaching).';
+            }
+
+            // Rule 2: Wellness service credits max 5.00 credits per year per employee
+            if ($nature === 'WELLNESS' && is_float($creditAmount) && $creditAmount > 0) {
+                $actYear = $activityStartDate !== null
+                    ? (int) substr($activityStartDate, 0, 4)
+                    : (int) date('Y');
+                $empIdInt = (int) $employee['employee_id'];
+                $wKey = $empIdInt . '_' . $actYear;
+
+                if (!isset($batchWellnessTracker[$wKey])) {
+                    $wellnessYearlyStmt->execute([$empIdInt, $creditTypeMap['WELLNESS'], $actYear]);
+                    $batchWellnessTracker[$wKey] = (float) $wellnessYearlyStmt->fetchColumn();
+                }
+
+                $projectedWellness = $batchWellnessTracker[$wKey] + $creditAmount;
+                if ($projectedWellness > 5.0001) {
+                    $remainingAllowance = max(0.0, 5.0 - $batchWellnessTracker[$wKey]);
+                    $rowErrors[] = sprintf(
+                        'Wellness service credits cannot exceed 5.00 credits per year (already earned %.2f in %d; remaining allowance: %.2f).',
+                        $batchWellnessTracker[$wKey],
+                        $actYear,
+                        $remainingAllowance
+                    );
+                } else {
+                    $batchWellnessTracker[$wKey] = $projectedWellness;
+                }
+            }
         }
 
         /*
@@ -625,6 +678,30 @@ try {
 
     /*
     |--------------------------------------------------------------------------
+    | SYNC SERVICE CREDIT UPLOAD BATCH TO GLOBAL GOOGLE CALENDAR
+    |--------------------------------------------------------------------------
+    |
+    | Offline-first: never blocks or fails the upload if internet is down.
+    | Only the batch employee count is sent (never individual credit balances).
+    |
+    */
+    try {
+        $uniqueEmpIds = [];
+        foreach ($validatedRows as $vRow) {
+            $uniqueEmpIds[(int) $vRow['employee_id']] = true;
+        }
+        $calService = new GoogleCalendarService($pdo);
+        $calService->syncServiceCreditUpload(
+            $uploadBatchId,
+            date('Y-m-d'),
+            max(1, count($uniqueEmpIds))
+        );
+    } catch (Throwable $calErr) {
+        error_log('PERSYS Service Credits calendar sync error: ' . $calErr->getMessage());
+    }
+
+    /*
+    |--------------------------------------------------------------------------
     | DISPATCH EMAIL NOTIFICATIONS TO UNIQUE AFFECTED EMPLOYEES
     |--------------------------------------------------------------------------
     |
@@ -671,8 +748,8 @@ try {
 
     $totalRecipients = count($uniqueRecipients);
     $emailSummaryText = $emailsFailed === 0
-        ? "{$emailsSent} email notification(s) sent."
-        : "{$emailsSent} of {$totalRecipients} email notification(s) sent.";
+        ? "{$emailsSent} email notification(s) queued for delivery."
+        : "{$emailsSent} of {$totalRecipients} email notification(s) queued for delivery.";
 
     respond([
         'success' => true,
