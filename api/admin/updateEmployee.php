@@ -228,6 +228,32 @@ try {
     }
 
     // ================================================
+    // CHECK DUPLICATE PLANTILLA ITEM NUMBER
+    // ================================================
+
+    $check = $pdo->prepare("
+        SELECT employee_id
+        FROM employees
+        WHERE plantilla_item_number = :plantilla_item_number
+          AND employee_id <> :employee_id
+        LIMIT 1
+    ");
+
+    $check->execute([
+        ':plantilla_item_number' => $input['plantilla_item_number'],
+        ':employee_id' => $employeeId
+    ]);
+
+    if ($check->fetch()) {
+        $pdo->rollBack();
+
+        send_update_json(409, [
+            'success' => false,
+            'message' => 'Plantilla item number already belongs to another employee.'
+        ]);
+    }
+
+    // ================================================
     // UPDATE EMPLOYEE INFORMATION
     // ================================================
 
@@ -288,9 +314,20 @@ try {
     error_log('PERSYS update employee DB error: ' . $e->getMessage());
 
     if ($e->getCode() === '23000') {
+        $errMsg = strtolower($e->getMessage());
+        if (str_contains($errMsg, 'deped_email') || str_contains($errMsg, 'email')) {
+            $dupMessage = 'DepEd email already belongs to another employee.';
+        } elseif (str_contains($errMsg, 'employee_number')) {
+            $dupMessage = 'Employee number already belongs to another employee.';
+        } elseif (str_contains($errMsg, 'plantilla')) {
+            $dupMessage = 'Plantilla item number already belongs to another employee.';
+        } else {
+            $dupMessage = 'Employee number, Plantilla item number, or DepEd email already exists.';
+        }
+
         send_update_json(409, [
             'success' => false,
-            'message' => 'Employee number or DepEd email already exists.'
+            'message' => $dupMessage
         ]);
     }
 

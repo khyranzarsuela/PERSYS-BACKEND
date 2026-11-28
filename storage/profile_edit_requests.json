@@ -22,5 +22,65 @@
         "created_at": "2026-11-26T23:34:54+08:00",
         "resolved_at": "2026-11-26T23:35:27+08:00",
         "resolved_by": "Juan Santos Dela Cruz"
+    },
+    {
+        "request_id": "REQ-20261128-001",
+        "employee_id": "EMP-ADMIN-03",
+        "employee_name": "Ezekiel Aquino Balagtas",
+        "category": "Employee Information",
+        "message": "request",
+        "status": "RESOLVED",
+        "admin_note": "oki",
+        "created_at": "2026-11-28T17:21:02+08:00",
+        "resolved_at": "2026-11-28T17:21:27+08:00",
+        "resolved_by": "Juan Santos Dela Cruz"
+    },
+    {
+        "request_id": "REQ-20261128-002",
+        "employee_id": "EMP-ADMIN-03",
+        "employee_name": "Ezekiel Aquino Balagtas",
+        "category": "Employee Information",
+        "message": "pa ayos",
+        "status": "RESOLVED",
+        "admin_note": "oki",
+        "created_at": "2026-11-28T17:26:59+08:00",
+        "resolved_at": "2026-11-28T17:27:35+08:00",
+        "resolved_by": "Juan Santos Dela Cruz"
+    },
+    {
+        "request_id": "REQ-20261128-003",
+        "employee_id": "EMP-93394T032032",
+        "employee_name": "Micah Cabuguas Dela Cruz",
+        "category": "Personal Information",
+        "message": "paayos",
+        "status": "RESOLVED",
+        "admin_note": "oki",
+        "created_at": "2026-11-28T17:48:51+08:00",
+        "resolved_at": "2026-11-28T17:50:15+08:00",
+        "resolved_by": "Juan Santos Dela Cruz"
+    },
+    {
+        "request_id": "REQ-20261128-004",
+        "employee_id": "EMP-20943-3939494",
+        "employee_name": "Danica Yvette Tolarba",
+        "category": "Personal Information",
+        "message": "fixxx",
+        "status": "RESOLVED",
+        "admin_note": "kkkkk",
+        "created_at": "2026-11-28T17:49:25+08:00",
+        "resolved_at": "2026-11-28T17:50:30+08:00",
+        "resolved_by": "Juan Santos Dela Cruz"
+    },
+    {
+        "request_id": "REQ-20261128-005",
+        "employee_id": "EMP-229393454",
+        "employee_name": "Clyza Clyz Cly",
+        "category": "Personal Information",
+        "message": "payos poo",
+        "status": "RESOLVED",
+        "admin_note": null,
+        "created_at": "2026-11-28T17:49:50+08:00",
+        "resolved_at": "2026-11-28T17:50:42+08:00",
+        "resolved_by": "Juan Santos Dela Cruz"
     }
 ]

@@ -188,20 +188,21 @@ final class GoogleCalendarService
         $action = $existingEventId !== '' ? self::ACTION_UPDATE : self::ACTION_CREATE;
 
         $payload = [
-            'summary'          => $summary,
-            'description'      => sprintf(
+            'summary'            => $summary,
+            'description'        => sprintf(
                 'Approved %s (%s to %s)',
                 trim((string) ($record['leave_type_name'] ?? 'Leave')),
                 $startDate,
                 $endDate
             ),
-            'start_date'       => $startDate,
-            'end_date'         => $endDate,
-            'exclusive_end'    => self::toExclusiveEndDate($endDate),
-            'persys_type'      => 'leave',
-            'persys_entity_id' => (string) $leaveId,
-            'leave_type_name'  => trim((string) ($record['leave_type_name'] ?? 'Leave')),
-            'employee_label'   => self::formatLastNameFirstInitial($record),
+            'start_date'         => $startDate,
+            'end_date'           => $endDate,
+            'exclusive_end'      => self::toExclusiveEndDate($endDate),
+            'persys_type'        => 'leave',
+            'persys_entity_id'   => (string) $leaveId,
+            'persys_employee_id' => (string) ($record['employee_id'] ?? ''),
+            'leave_type_name'    => trim((string) ($record['leave_type_name'] ?? 'Leave')),
+            'employee_label'     => self::formatLastNameFirstInitial($record),
         ];
 
         // Mark leave request as PENDING before attempting external call
@@ -610,10 +611,14 @@ final class GoogleCalendarService
 
     /**
      * Fetch global read-only events for [$startDate, $endDate].
-     * Automatically falls back to local MySQL if Google Calendar is disabled or unreachable.
+     * When $onlyEmployeeId is provided (User view), only that employee's Approved Leave
+     * events are returned alongside global Service Credit Upload dates.
+     * When $onlyEmployeeId is null (Admin & Principal views), all Approved Leave events
+     * and all Service Credit Upload dates are returned globally.
      *
      * @return array{
      *   source: string,
+     *   scope: string,
      *   calendar_enabled: bool,
      *   timezone: string,
      *   start_date: string,
@@ -621,7 +626,7 @@ final class GoogleCalendarService
      *   events: array<int, array<string, mixed>>
      * }
      */
-    public function getGlobalEvents(string $startDate, string $endDate): array
+    public function getGlobalEvents(string $startDate, string $endDate, ?int $onlyEmployeeId = null): array
     {
         $startYmd = self::normalizeDateYMD($startDate);
         $endYmd   = self::normalizeDateYMD($endDate);
@@ -629,11 +634,15 @@ final class GoogleCalendarService
             $endYmd = $startYmd;
         }
 
-        $localEvents = $this->fetchLocalEventsFromMySql($startYmd, $endYmd);
+        $isPersonalScope = ($onlyEmployeeId !== null && $onlyEmployeeId > 0);
+        $scopeLabel      = $isPersonalScope ? 'personal_leaves' : 'global';
+
+        $localEvents = $this->fetchLocalEventsFromMySql($startYmd, $endYmd, $onlyEmployeeId);
 
         if (!$this->isConfiguredAndEnabled()) {
             return [
                 'source'           => 'local_fallback',
+                'scope'            => $scopeLabel,
                 'calendar_enabled' => $this->enabled,
                 'timezone'         => $this->timezone,
                 'start_date'       => $startYmd,
@@ -649,13 +658,18 @@ final class GoogleCalendarService
             if (is_string($rawCached) && $rawCached !== '') {
                 $decoded = json_decode($rawCached, true);
                 if (is_array($decoded) && isset($decoded['events']) && is_array($decoded['events'])) {
+                    $scopedGoogle = $isPersonalScope
+                        ? $this->filterGoogleEventsForEmployee($decoded['events'], $localEvents, $onlyEmployeeId)
+                        : $decoded['events'];
+
                     return [
                         'source'           => 'google_calendar',
+                        'scope'            => $scopeLabel,
                         'calendar_enabled' => true,
                         'timezone'         => $this->timezone,
                         'start_date'       => $startYmd,
                         'end_date'         => $endYmd,
-                        'events'           => $this->mergeGoogleAndLocalUnsyncedEvents($decoded['events'], $localEvents),
+                        'events'           => $this->mergeGoogleAndLocalUnsyncedEvents($scopedGoogle, $localEvents),
                     ];
                 }
             }
@@ -669,10 +683,15 @@ final class GoogleCalendarService
                 json_encode(['cached_at' => time(), 'events' => $googleEvents], JSON_UNESCAPED_UNICODE)
             );
 
-            $mergedEvents = $this->mergeGoogleAndLocalUnsyncedEvents($googleEvents, $localEvents);
+            $scopedGoogle = $isPersonalScope
+                ? $this->filterGoogleEventsForEmployee($googleEvents, $localEvents, $onlyEmployeeId)
+                : $googleEvents;
+
+            $mergedEvents = $this->mergeGoogleAndLocalUnsyncedEvents($scopedGoogle, $localEvents);
 
             return [
                 'source'           => 'google_calendar',
+                'scope'            => $scopeLabel,
                 'calendar_enabled' => true,
                 'timezone'         => $this->timezone,
                 'start_date'       => $startYmd,
@@ -684,6 +703,7 @@ final class GoogleCalendarService
 
             return [
                 'source'           => 'local_fallback',
+                'scope'            => $scopeLabel,
                 'calendar_enabled' => $this->enabled,
                 'timezone'         => $this->timezone,
                 'start_date'       => $startYmd,
@@ -1033,6 +1053,9 @@ final class GoogleCalendarService
             'persys_entity_id'     => (string) ($payload['persys_entity_id'] ?? ''),
             'persys_inclusive_end' => $inclusiveEnd,
         ];
+        if (!empty($payload['persys_employee_id'])) {
+            $privateProps['persys_employee_id'] = (string) $payload['persys_employee_id'];
+        }
         if (!empty($payload['leave_type_name'])) {
             $privateProps['persys_leave_type'] = (string) $payload['leave_type_name'];
         }
@@ -1093,6 +1116,9 @@ final class GoogleCalendarService
             'persys_entity_id'     => (string) ($payload['persys_entity_id'] ?? ''),
             'persys_inclusive_end' => $inclusiveEnd,
         ];
+        if (!empty($payload['persys_employee_id'])) {
+            $privateProps['persys_employee_id'] = (string) $payload['persys_employee_id'];
+        }
         if (!empty($payload['leave_type_name'])) {
             $privateProps['persys_leave_type'] = (string) $payload['leave_type_name'];
         }
@@ -1264,12 +1290,14 @@ final class GoogleCalendarService
                 $evEnd = self::normalizeDateYMD((string) $priv['persys_inclusive_end']);
             }
 
-            $entityId = isset($priv['persys_entity_id']) ? (string) $priv['persys_entity_id'] : null;
+            $entityId   = isset($priv['persys_entity_id']) ? (string) $priv['persys_entity_id'] : null;
+            $employeeId = isset($priv['persys_employee_id']) ? (string) $priv['persys_employee_id'] : null;
 
             $normalized[] = [
                 'id'            => $raw['id'],
                 'google_id'     => $raw['id'],
                 'entity_id'     => $entityId,
+                'employee_id'   => $employeeId,
                 'title'         => $summary ?: ($type === 'service_credit_upload' ? 'Service Credits Uploaded' : 'On Leave'),
                 'start'         => $evStart,
                 'end'           => $evEnd,
@@ -1487,19 +1515,22 @@ final class GoogleCalendarService
        ========================================================================= */
 
     /**
-     * Build the normalized global events list directly from local MySQL
+     * Build the normalized events list directly from local MySQL
      * (Approved Leaves + Service Credit Upload Batches).
+     * When $onlyEmployeeId is passed, only that employee's Approved Leaves are queried,
+     * while Service Credit Upload Batches remain global.
      *
      * @return array<int, array<string, mixed>>
      */
-    private function fetchLocalEventsFromMySql(string $startYmd, string $endYmd): array
+    private function fetchLocalEventsFromMySql(string $startYmd, string $endYmd, ?int $onlyEmployeeId = null): array
     {
         $events = [];
 
         // 1. Approved Leave Requests overlapping [$startYmd, $endYmd]
-        $leaveStmt = $this->pdo->prepare("
+        $leaveSql = "
             SELECT
                 lr.leave_request_id,
+                lr.employee_id,
                 lr.request_number,
                 DATE(lr.start_datetime) AS start_date,
                 DATE(lr.end_datetime)   AS end_date,
@@ -1518,13 +1549,23 @@ final class GoogleCalendarService
             WHERE lr.status = 'Approved'
               AND DATE(lr.start_datetime) <= ?
               AND DATE(lr.end_datetime)   >= ?
-            ORDER BY lr.start_datetime ASC, lr.leave_request_id ASC
-        ");
-        $leaveStmt->execute([$endYmd, $startYmd]);
+        ";
+        $leaveParams = [$endYmd, $startYmd];
+
+        if ($onlyEmployeeId !== null && $onlyEmployeeId > 0) {
+            $leaveSql .= " AND lr.employee_id = ?";
+            $leaveParams[] = $onlyEmployeeId;
+        }
+
+        $leaveSql .= " ORDER BY lr.start_datetime ASC, lr.leave_request_id ASC";
+
+        $leaveStmt = $this->pdo->prepare($leaveSql);
+        $leaveStmt->execute($leaveParams);
         $leaveRows = $leaveStmt->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($leaveRows as $r) {
             $lid      = (int) $r['leave_request_id'];
+            $empId    = (int) ($r['employee_id'] ?? 0);
             $sDate    = self::normalizeDateYMD((string) $r['start_date']);
             $eDate    = self::normalizeDateYMD((string) $r['end_date']);
             $title    = self::buildLeaveEventTitle($r);
@@ -1534,6 +1575,7 @@ final class GoogleCalendarService
                 'id'            => !empty($r['google_event_id']) ? (string) $r['google_event_id'] : ('local_leave_' . $lid),
                 'google_id'     => !empty($r['google_event_id']) ? (string) $r['google_event_id'] : null,
                 'entity_id'     => (string) $lid,
+                'employee_id'   => (string) $empId,
                 'title'         => $title,
                 'start'         => $sDate,
                 'end'           => $eDate,
@@ -1590,6 +1632,62 @@ final class GoogleCalendarService
         }
 
         return $events;
+    }
+
+    /**
+     * Filter Google Calendar API events for a specific employee (User view):
+     * - Keeps all `service_credit_upload` events (global).
+     * - Keeps `leave` events only if they belong to $onlyEmployeeId (matched via
+     *   persys_employee_id or the employee's local MySQL leave_request_id / google_event_id).
+     *
+     * @param array<int, array<string, mixed>> $googleEvents
+     * @param array<int, array<string, mixed>> $employeeLocalEvents
+     * @return array<int, array<string, mixed>>
+     */
+    private function filterGoogleEventsForEmployee(
+        array $googleEvents,
+        array $employeeLocalEvents,
+        int $onlyEmployeeId
+    ): array {
+        $ownedLeaveIds  = [];
+        $ownedGoogleIds = [];
+        $empIdStr       = (string) $onlyEmployeeId;
+
+        foreach ($employeeLocalEvents as $lEv) {
+            if (($lEv['type'] ?? '') !== 'leave') {
+                continue;
+            }
+            if (!empty($lEv['entity_id'])) {
+                $ownedLeaveIds[(string) $lEv['entity_id']] = true;
+            }
+            if (!empty($lEv['google_id'])) {
+                $ownedGoogleIds[(string) $lEv['google_id']] = true;
+            }
+        }
+
+        $filtered = [];
+        foreach ($googleEvents as $gEv) {
+            // Global Service Credit Upload dates are visible to all users
+            if (($gEv['type'] ?? '') === 'service_credit_upload') {
+                $filtered[] = $gEv;
+                continue;
+            }
+
+            // Leave events: keep only if owned by $onlyEmployeeId
+            $evEmpId    = (string) ($gEv['employee_id'] ?? '');
+            $evEntityId = (string) ($gEv['entity_id'] ?? '');
+            $evGoogleId = (string) ($gEv['google_id'] ?? $gEv['id'] ?? '');
+
+            if (
+                ($evEmpId !== '' && $evEmpId === $empIdStr) ||
+                ($evEntityId !== '' && isset($ownedLeaveIds[$evEntityId])) ||
+                ($evGoogleId !== '' && isset($ownedGoogleIds[$evGoogleId]))
+            ) {
+                $filtered[] = $gEv;
+            }
+        }
+
+        return $filtered;
     }
 
     /**

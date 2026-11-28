@@ -181,6 +181,23 @@ try {
         ]);
     }
 
+    // Duplicate Plantilla item number.
+    $check = $pdo->prepare(
+        'SELECT 1 FROM employees
+         WHERE plantilla_item_number = :plantilla LIMIT 1'
+    );
+
+    $check->execute([
+        ':plantilla' => $input['plantilla_item_number']
+    ]);
+
+    if ($check->fetch()) {
+        send_add_employee_json(409, [
+            'success' => false,
+            'message' => 'Plantilla item number already exists.'
+        ]);
+    }
+
     // Insert into employees only.
     $insert = $pdo->prepare("
         INSERT INTO employees (
@@ -242,11 +259,22 @@ try {
 } catch (PDOException $e) {
     error_log('PERSYS add employee database error: ' . $e->getMessage());
 
-    // Handle database unique-constraint conflicts as well.
+    // Handle database unique-constraint conflicts with specific cause message.
     if ($e->getCode() === '23000') {
+        $errMsg = strtolower($e->getMessage());
+        if (str_contains($errMsg, 'deped_email') || str_contains($errMsg, 'email')) {
+            $dupMessage = 'DepEd email already exists.';
+        } elseif (str_contains($errMsg, 'employee_number')) {
+            $dupMessage = 'Employee number already exists.';
+        } elseif (str_contains($errMsg, 'plantilla')) {
+            $dupMessage = 'Plantilla item number already exists.';
+        } else {
+            $dupMessage = 'Employee number, Plantilla item number, or DepEd email already exists.';
+        }
+
         send_add_employee_json(409, [
             'success' => false,
-            'message' => 'Employee number or DepEd email already exists.'
+            'message' => $dupMessage
         ]);
     }
 

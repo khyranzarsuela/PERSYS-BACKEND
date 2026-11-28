@@ -35,6 +35,17 @@ if (!is_logged_in()) {
     ]);
 }
 
+// Determine leave visibility scope from the server-side session:
+// - Regular Admin & Principal (role_id === ADMIN_ROLE_ID in VIEW_ADMIN): see all global Approved Leaves + global Service Credit Uploads.
+// - Users (Teaching, Non-Teaching, or Admin switched to VIEW_USER): see only their own Approved Leaves + global Service Credit Uploads.
+$isAdminOrPrincipalView = (
+    (int) ($_SESSION['role_id'] ?? 0) === ADMIN_ROLE_ID &&
+    is_active_view(VIEW_ADMIN)
+);
+$onlyEmployeeId = $isAdminOrPrincipalView
+    ? null
+    : max(1, (int) ($_SESSION['employee_id'] ?? 0));
+
 // Release session lock before external/database fetch
 session_write_close();
 
@@ -50,7 +61,7 @@ try {
     }
 
     $calService = new GoogleCalendarService();
-    $result     = $calService->getGlobalEvents($startParam, $endParam);
+    $result     = $calService->getGlobalEvents($startParam, $endParam, $onlyEmployeeId);
 
     send_calendar_events_json(200, [
         'success' => true,

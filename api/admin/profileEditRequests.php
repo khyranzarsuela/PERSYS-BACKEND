@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/ProfileEditRequestStore.php';
+require_once dirname(__DIR__, 2) . '/mailer.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -132,14 +133,55 @@ try {
         ]);
     }
 
+    // Send / enqueue email notification to the personnel when the request is RESOLVED
+    $emailDispatched = false;
+    if (strcasecmp((string) ($updated['status'] ?? ''), 'RESOLVED') === 0) {
+        try {
+            $pdo = $pdo ?? db();
+            $empLookupStmt = $pdo->prepare("
+                SELECT deped_email, first_name, middle_name, last_name
+                FROM employees
+                WHERE employee_number = ?
+                LIMIT 1
+            ");
+            $empLookupStmt->execute([trim((string) ($updated['employee_id'] ?? ''))]);
+            $empRow = $empLookupStmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($empRow && !empty($empRow['deped_email'])) {
+                $recipientEmail = trim((string) $empRow['deped_email']);
+                $recipientName  = trim((string) ($updated['employee_name'] ?? ''));
+                if ($recipientName === '') {
+                    $recipientName = trim(implode(' ', array_filter([
+                        trim((string) ($empRow['first_name'] ?? '')),
+                        trim((string) ($empRow['middle_name'] ?? '')),
+                        trim((string) ($empRow['last_name'] ?? '')),
+                    ])));
+                }
+
+                $emailDispatched = send_profile_edit_resolved_email(
+                    $recipientEmail,
+                    $recipientName,
+                    (string) ($updated['request_id'] ?? $requestId),
+                    (string) ($updated['category'] ?? 'Profile Information'),
+                    'RESOLVED',
+                    isset($updated['admin_note']) ? (string) $updated['admin_note'] : $adminNote,
+                    $resolvedBy
+                );
+            }
+        } catch (Throwable $mailErr) {
+            error_log('PERSYS profileEditRequests resolution email error: ' . $mailErr->getMessage());
+        }
+    }
+
     $summary = $store->listAllForAdmin(null, null);
 
     send_admin_edit_req_json(200, [
         'success' => true,
         'message' => sprintf('Request %s has been marked as %s.', $requestId, $updated['status']),
         'data'    => [
-            'request'       => $updated,
-            'pending_count' => $summary['pending_count']
+            'request'          => $updated,
+            'pending_count'    => $summary['pending_count'],
+            'email_dispatched' => $emailDispatched
         ]
     ]);
 

@@ -429,3 +429,115 @@ HTML;
 
     return enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText) !== null;
 }
+
+/**
+ * Enqueue (and attempt immediate non-blocking delivery of) a Profile Edit Request
+ * update email notification when an Administrator resolves (or reviews) a request.
+ */
+function send_profile_edit_resolved_email(
+    string $recipientEmail,
+    string $recipientName,
+    string $requestId,
+    string $category,
+    string $status,
+    ?string $adminNote = null,
+    ?string $resolvedBy = null
+): bool {
+    $recipientEmail = trim($recipientEmail);
+    if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+
+    $isResolved    = strcasecmp($status, 'RESOLVED') === 0;
+    $displayStatus = $isResolved ? 'Resolved' : 'Declined';
+    $greetingName  = trim($recipientName) !== '' ? trim($recipientName) : 'Employee';
+    $categoryLabel = trim($category) !== '' ? trim($category) : 'Profile Information';
+    $reviewerLabel = ($resolvedBy !== null && trim($resolvedBy) !== '') ? trim($resolvedBy) : 'Administrator';
+    $cleanNote     = ($adminNote !== null && trim($adminNote) !== '') ? trim($adminNote) : null;
+
+    $subject = "Profile Edit Request {$displayStatus} ({$requestId}) – PERSYS";
+
+    $introText = $isResolved
+        ? "Good news! Your Profile Edit Request ({$requestId}) has been resolved by the administrator, and your profile record has been updated in PERSYS."
+        : "Your Profile Edit Request ({$requestId}) has been reviewed by the administrator and marked as {$displayStatus}.";
+
+    $noteLineText = $cleanNote !== null ? "Admin Note: {$cleanNote}\n" : '';
+
+    $bodyText =
+        "Hello {$greetingName},\n\n" .
+        "{$introText}\n\n" .
+        "Request ID: {$requestId}\n" .
+        "Section: {$categoryLabel}\n" .
+        "Status: {$displayStatus}\n" .
+        "Reviewed By: {$reviewerLabel}\n" .
+        $noteLineText . "\n" .
+        "You can now log in to your PERSYS account to check your profile details.\n\n" .
+        "Thank you,\n" .
+        "PERSYS – Personnel Information Management System";
+
+    $safeName     = htmlspecialchars($greetingName, ENT_QUOTES, 'UTF-8');
+    $safeReqId    = htmlspecialchars($requestId, ENT_QUOTES, 'UTF-8');
+    $safeCategory = htmlspecialchars($categoryLabel, ENT_QUOTES, 'UTF-8');
+    $safeReviewer = htmlspecialchars($reviewerLabel, ENT_QUOTES, 'UTF-8');
+    $safeIntro    = htmlspecialchars($introText, ENT_QUOTES, 'UTF-8');
+    $statusColor  = $isResolved ? '#166534' : '#991B1B';
+    $statusBg     = $isResolved ? '#DCFCE7' : '#FEE2E2';
+
+    $noteRowHtml = $cleanNote !== null
+        ? '<tr><td style="padding: 6px 0; color: #6b7280; vertical-align: top;">Admin Note:</td><td style="padding: 6px 0; font-weight: 600; color: #1f2937;">' .
+          nl2br(htmlspecialchars($cleanNote, ENT_QUOTES, 'UTF-8')) . '</td></tr>'
+        : '';
+
+    $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 18px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Profile Edit Request {$displayStatus}</h2>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>{$safeIntro}</p>
+    <p>
+      <span style="display: inline-block; padding: 4px 12px; border-radius: 999px; font-weight: 700; font-size: 13px; background: {$statusBg}; color: {$statusColor};">
+        {$displayStatus}
+      </span>
+    </p>
+    <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin: 14px 0;">
+      <tr><td style="padding: 6px 0; color: #6b7280; width: 140px;">Request ID:</td><td style="padding: 6px 0; font-weight: 700;">{$safeReqId}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Section:</td><td style="padding: 6px 0; font-weight: 700;">{$safeCategory}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Reviewed By:</td><td style="padding: 6px 0; font-weight: 700;">{$safeReviewer}</td></tr>
+      {$noteRowHtml}
+    </table>
+    <p>You can now log in to your PERSYS account to view your updated profile information.</p>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+    $queueId = enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText);
+    if ($queueId === null) {
+        return false;
+    }
+
+    // Attempt immediate delivery so the employee gets the email right away;
+    // if offline or SMTP fails, the row remains 'pending' in email_queue for automatic background retry.
+    try {
+        $sendResult = send_raw_smtp_email($recipientEmail, $subject, $bodyHtml, $bodyText);
+        if (!empty($sendResult['success'])) {
+            $pdo = db();
+            $stmt = $pdo->prepare("
+                UPDATE email_queue
+                SET status = 'sent',
+                    attempts = 1,
+                    last_error = NULL,
+                    next_retry_at = NULL,
+                    sent_at = NOW()
+                WHERE id = ?
+            ");
+            $stmt->execute([$queueId]);
+        }
+    } catch (Throwable $ignore) {
+        // Leaves row as 'pending' in email_queue for JobManager auto-retry
+    }
+
+    return true;
+}
