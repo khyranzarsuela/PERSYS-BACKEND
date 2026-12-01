@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/ProfileMediaHelper.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -80,6 +81,8 @@ try {
         ]);
     }
 
+    $mediaMeta = get_account_media_meta($pdo, (int) $_SESSION['account_id']);
+
     // Never return password hashes or passwords from a profile API.
     send_user_profile_json(200, [
         'success' => true,
@@ -98,6 +101,9 @@ try {
                 'deped_email'               => $profile['deped_email'],
                 'username'                  => $profile['username'],
                 'role_name'                 => $profile['role_name'],
+                'has_profile_picture'       => $mediaMeta['has_profile_picture'],
+                'has_profile_banner'        => $mediaMeta['has_profile_banner'],
+                'media_version'             => $mediaMeta['media_version'],
             ]
         ]
     ]);

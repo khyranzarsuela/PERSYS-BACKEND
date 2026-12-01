@@ -4,6 +4,8 @@ declare(strict_types=1);
 require_once __DIR__ . '/database.php';
 require_once __DIR__ . '/mailer.php';
 require_once __DIR__ . '/GoogleCalendarService.php';
+require_once __DIR__ . '/HolidayService.php';
+require_once __DIR__ . '/ReportExportHelper.php';
 
 /**
  * JobManager
@@ -12,28 +14,35 @@ require_once __DIR__ . '/GoogleCalendarService.php';
  * for PERSYS (Personnel Information Management System).
  *
  * Registered Jobs:
- *   1. monthly_report_generator      — Monthly on the 1st at 1:00 AM
- *   2. auto_archive_history          — Monthly on the 1st at 2:00 AM
- *   3. pending_leave_reminder_digest — Daily at 8:00 AM
- *   4. email_queue_worker            — Every 2 minutes
- *   5. automated_database_backup     — Weekends (Sat & Sun) at 2:00 AM
+ *   1. automated_monthly_admin_reports     — Monthly on the 1st at 1:00 AM
+ *   2. automated_monthly_personnel_reports — Monthly on the 1st at 1:30 AM
+ *   3. auto_archive_history                — Monthly on the 1st at 2:00 AM
+ *   4. pending_leave_reminder_digest       — Daily at 8:00 AM
+ *   5. email_queue_worker                  — Every 2 minutes
+ *   6. automated_database_backup           — Weekends (Sat & Sun) at 2:00 AM
+ *   7. google_calendar_sync                — Every 2 minutes
+ *   8. ph_holiday_sync                     — Monthly on the 1st at 3:00 AM
  */
 final class JobManager
 {
-    public const JOB_MONTHLY_REPORT       = 'monthly_report_generator';
-    public const JOB_AUTO_ARCHIVE         = 'auto_archive_history';
-    public const JOB_LEAVE_DIGEST         = 'pending_leave_reminder_digest';
-    public const JOB_EMAIL_QUEUE          = 'email_queue_worker';
-    public const JOB_DB_BACKUP            = 'automated_database_backup';
-    public const JOB_GOOGLE_CALENDAR_SYNC = 'google_calendar_sync';
+    public const JOB_MONTHLY_ADMIN_REPORTS     = 'automated_monthly_admin_reports';
+    public const JOB_MONTHLY_PERSONNEL_REPORTS = 'automated_monthly_personnel_reports';
+    public const JOB_AUTO_ARCHIVE              = 'auto_archive_history';
+    public const JOB_LEAVE_DIGEST              = 'pending_leave_reminder_digest';
+    public const JOB_EMAIL_QUEUE               = 'email_queue_worker';
+    public const JOB_DB_BACKUP                 = 'automated_database_backup';
+    public const JOB_GOOGLE_CALENDAR_SYNC      = 'google_calendar_sync';
+    public const JOB_HOLIDAY_SYNC              = 'ph_holiday_sync';
 
     public const DEFAULT_RETENTION_DAYS = 90;
     public const MAX_BACKUP_FILES       = 30;
+    public const MAX_MONTHLY_REPORT_FILES = 24;
     public const EMAIL_BATCH_LIMIT      = 15;
 
     private PDO $pdo;
     private string $lockDir;
     private string $backupDir;
+    private string $monthlyReportsDir;
 
     public function __construct(?PDO $pdo = null)
     {
@@ -47,9 +56,14 @@ final class JobManager
             __DIR__ . DIRECTORY_SEPARATOR . 'backups',
             'persys_backups'
         );
+        $this->monthlyReportsDir = $this->resolveWritableDir(
+            __DIR__ . DIRECTORY_SEPARATOR . 'storage' . DIRECTORY_SEPARATOR . 'monthly_reports',
+            'persys_monthly_reports'
+        );
 
         $this->protectDirectory($this->lockDir);
         $this->protectDirectory($this->backupDir);
+        $this->protectDirectory($this->monthlyReportsDir);
         self::ensureSchema($this->pdo);
     }
 
@@ -61,11 +75,17 @@ final class JobManager
     public static function getJobDefinitions(): array
     {
         return [
-            self::JOB_MONTHLY_REPORT => [
-                'job_name'     => self::JOB_MONTHLY_REPORT,
-                'display_name' => 'Monthly Report Generator',
+            self::JOB_MONTHLY_ADMIN_REPORTS => [
+                'job_name'     => self::JOB_MONTHLY_ADMIN_REPORTS,
+                'display_name' => 'Automated Monthly Admin Reports',
                 'schedule'     => 'Monthly on the 1st at 1:00 AM',
-                'description'  => 'Prepares full previous-month Summary of Available Leave and Leave Reports datasets for the 3-day download window.'
+                'description'  => 'Sends one email notification per active Admin and Principal containing two separate Excel files for the previous month: Summary of Available Leave and Leave Reports.'
+            ],
+            self::JOB_MONTHLY_PERSONNEL_REPORTS => [
+                'job_name'     => self::JOB_MONTHLY_PERSONNEL_REPORTS,
+                'display_name' => 'Automated Monthly Personnel Reports',
+                'schedule'     => 'Monthly on the 1st at 1:30 AM',
+                'description'  => 'Sends an individual monthly email summary to each active employee detailing their service credits (earned, used, and current balance) and leave requests with inline holiday details.'
             ],
             self::JOB_AUTO_ARCHIVE => [
                 'job_name'     => self::JOB_AUTO_ARCHIVE,
@@ -96,6 +116,12 @@ final class JobManager
                 'display_name' => 'Google Calendar Queue Sync',
                 'schedule'     => 'Every 2 minutes',
                 'description'  => 'Retries pending or failed Google Calendar events (Approved Leaves and Service Credit Upload dates) from calendar_sync_queue when internet connectivity returns.'
+            ],
+            self::JOB_HOLIDAY_SYNC => [
+                'job_name'     => self::JOB_HOLIDAY_SYNC,
+                'display_name' => 'Philippine Holiday Sync',
+                'schedule'     => 'Monthly on the 1st at 3:00 AM',
+                'description'  => 'Syncs official Philippine public holidays for the current and next year from Nager.Date v4 API into local MySQL while preserving manual school holidays.'
             ],
         ];
     }
@@ -155,6 +181,9 @@ final class JobManager
 
         // 5. Google Calendar sync columns and calendar_sync_queue table
         GoogleCalendarService::ensureSchema($pdo);
+
+        // 6. Philippine Holidays local cache table
+        HolidayService::ensureSchema($pdo);
 
         $initialized = true;
     }
@@ -264,12 +293,14 @@ final class JobManager
 
         try {
             $outcome = match ($jobName) {
-                self::JOB_MONTHLY_REPORT       => $this->executeMonthlyReportGenerator(),
-                self::JOB_AUTO_ARCHIVE         => $this->executeAutoArchiveHistory(),
-                self::JOB_LEAVE_DIGEST         => $this->executePendingLeaveReminderDigest(),
-                self::JOB_EMAIL_QUEUE          => $this->executeEmailQueueWorker(),
-                self::JOB_DB_BACKUP            => $this->executeAutomatedDatabaseBackup(),
-                self::JOB_GOOGLE_CALENDAR_SYNC => $this->executeGoogleCalendarSync(),
+                self::JOB_MONTHLY_ADMIN_REPORTS     => $this->executeAutomatedMonthlyAdminReports(),
+                self::JOB_MONTHLY_PERSONNEL_REPORTS => $this->executeAutomatedMonthlyPersonnelReports(),
+                self::JOB_AUTO_ARCHIVE              => $this->executeAutoArchiveHistory(),
+                self::JOB_LEAVE_DIGEST              => $this->executePendingLeaveReminderDigest(),
+                self::JOB_EMAIL_QUEUE               => $this->executeEmailQueueWorker(),
+                self::JOB_DB_BACKUP                 => $this->executeAutomatedDatabaseBackup(),
+                self::JOB_GOOGLE_CALENDAR_SYNC      => $this->executeGoogleCalendarSync(),
+                self::JOB_HOLIDAY_SYNC              => $this->executePhilippineHolidaySync(),
             };
 
             $recordsProcessed = (int) ($outcome['records_processed'] ?? 0);
@@ -317,46 +348,169 @@ final class JobManager
     }
 
     /* =========================================================================
-       EXISTING JOB: MONTHLY REPORT GENERATOR (1st of Month @ 1:00 AM)
-       ========================================================================= */
-
-    private function executeMonthlyReportGenerator(): array
+       JOB 1A: AUTOMATED MONTHLY ADMIN REPORTS (1st of Month @ 1:00 AM)
+       =========================================================================
+       Rules:
+       - Covers the full previous calendar month (1st to last day of last month).
+       - Builds two separate Excel (.xlsx) files using ReportExportHelper:
+           1. Summary_of_Available_Leave_{Month}_{Year}.xlsx
+           2. Leave_Reports_{Month}_{Year}.xlsx (with inline holiday details + Notes footer)
+       - Saves files inside protected `storage/monthly_reports/` and rotates old files.
+       - Sends ONE email notification containing BOTH separate Excel attachments
+         to each active Admin & Principal account (deduplicated by email) via `email_queue`.
+    */
+    private function executeAutomatedMonthlyAdminReports(): array
     {
         $now = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
         $prevMonthDt = $now->modify('first day of last month');
-        $year  = (int) $prevMonthDt->format('Y');
-        $month = (int) $prevMonthDt->format('n');
+        $year      = (int) $prevMonthDt->format('Y');
+        $month     = (int) $prevMonthDt->format('n');
         $monthName = $prevMonthDt->format('F');
         $startDate = $prevMonthDt->format('Y-m-01');
         $endDate   = $prevMonthDt->format('Y-m-t');
+        $periodLabel = sprintf('%s 1, %d – %s %d, %d', $monthName, $year, $monthName, (int) $prevMonthDt->format('t'), $year);
 
-        // Count active employees covered in Summary of Available Leave
-        $empCount = (int) $this->pdo->query("SELECT COUNT(*) FROM employees")->fetchColumn();
+        // 1. Generate both separate Excel workbooks
+        $availSummary = ReportExportHelper::buildSummaryAvailableLeaveXlsx($this->pdo, $startDate, $endDate);
+        $leaveReports = ReportExportHelper::buildLeaveReportsXlsx($this->pdo, $startDate, $endDate);
 
-        // Count approved leave requests overlapping previous month
-        $stmt = $this->pdo->prepare("
-            SELECT COUNT(*)
-            FROM leave_requests
-            WHERE status = 'Approved'
-              AND DATE(start_datetime) <= ?
-              AND DATE(end_datetime) >= ?
+        $stamp = $now->format('Ymd_His');
+        $availAttachName = sprintf('Summary_of_Available_Leave_%s_%d.xlsx', $monthName, $year);
+        $leaveAttachName = sprintf('Leave_Reports_%s_%d.xlsx', $monthName, $year);
+
+        $availDiskPath = $this->monthlyReportsDir . DIRECTORY_SEPARATOR . sprintf('monthly_avail_%d_%02d_%s.xlsx', $year, $month, $stamp);
+        $leaveDiskPath = $this->monthlyReportsDir . DIRECTORY_SEPARATOR . sprintf('monthly_leave_%d_%02d_%s.xlsx', $year, $month, $stamp);
+
+        if (@file_put_contents($availDiskPath, $availSummary['bytes']) === false) {
+            throw new RuntimeException('Unable to write Summary of Available Leave Excel file to storage.');
+        }
+        if (@file_put_contents($leaveDiskPath, $leaveReports['bytes']) === false) {
+            throw new RuntimeException('Unable to write Leave Reports Excel file to storage.');
+        }
+
+        $this->rotateMonthlyReportFiles(self::MAX_MONTHLY_REPORT_FILES);
+
+        // 2. Fetch all active Admin & Principal accounts with valid emails (deduplicated by email)
+        $adminStmt = $this->pdo->query("
+            SELECT DISTINCT
+                e.deped_email,
+                CONCAT(
+                    e.first_name,
+                    CASE
+                        WHEN e.middle_name IS NOT NULL AND e.middle_name <> ''
+                        THEN CONCAT(' ', e.middle_name)
+                        ELSE ''
+                    END,
+                    ' ',
+                    e.last_name
+                ) AS full_name,
+                e.position,
+                r.role_name
+            FROM accounts a
+            INNER JOIN employees e
+                ON e.employee_id = a.employee_id
+            LEFT JOIN roles r
+                ON r.role_id = a.role_id
+            WHERE a.is_active = 1
+              AND (a.role_id = 1 OR LOWER(COALESCE(r.role_name, '')) IN ('admin', 'principal'))
+              AND e.deped_email IS NOT NULL
+              AND TRIM(e.deped_email) <> ''
         ");
-        $stmt->execute([$endDate, $startDate]);
-        $approvedLeaveCount = (int) $stmt->fetchColumn();
+        $recipientsRaw = $adminStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $totalRecords = $empCount + $approvedLeaveCount;
+        $uniqueRecipients = [];
+        foreach ($recipientsRaw as $rec) {
+            $emailLower = strtolower(trim((string) ($rec['deped_email'] ?? '')));
+            if ($emailLower !== '' && filter_var($emailLower, FILTER_VALIDATE_EMAIL)) {
+                $uniqueRecipients[$emailLower] = [
+                    'email' => trim((string) $rec['deped_email']),
+                    'name'  => trim((string) ($rec['full_name'] ?? 'Administrator')),
+                ];
+            }
+        }
+
+        $attachments = [
+            ['path' => $availDiskPath, 'name' => $availAttachName],
+            ['path' => $leaveDiskPath, 'name' => $leaveAttachName],
+        ];
+
+        $subject = sprintf('PERSYS Automated Monthly Admin Reports — %s %d', $monthName, $year);
+        $availRowsCount = (int) $availSummary['row_count'];
+        $leaveRowsCount = (int) $leaveReports['row_count'];
+        $leaveReqCount  = (int) $leaveReports['leave_request_count'];
+        $holidaysCount  = (int) $leaveReports['holidays_count'];
+
+        $safePeriod      = htmlspecialchars($periodLabel, ENT_QUOTES, 'UTF-8');
+        $safeMonthYear   = htmlspecialchars("{$monthName} {$year}", ENT_QUOTES, 'UTF-8');
+        $safeAvailFile   = htmlspecialchars($availAttachName, ENT_QUOTES, 'UTF-8');
+        $safeLeaveFile   = htmlspecialchars($leaveAttachName, ENT_QUOTES, 'UTF-8');
+
+        $queuedCount = 0;
+        foreach ($uniqueRecipients as $recipient) {
+            $recName  = $recipient['name'] !== '' ? $recipient['name'] : 'Administrator';
+            $safeName = htmlspecialchars($recName, ENT_QUOTES, 'UTF-8');
+
+            $bodyText =
+                "Hello {$recName},\n\n" .
+                "Your Automated Monthly Admin Reports for {$monthName} {$year} ({$periodLabel}) are ready.\n\n" .
+                "Two separate Excel (.xlsx) files are attached to this email:\n" .
+                "  1. {$availAttachName} — {$availRowsCount} employee record(s) with credit activity\n" .
+                "  2. {$leaveAttachName} — {$leaveReqCount} approved leave request(s) ({$leaveRowsCount} daily row(s), {$holidaysCount} holiday(s) noted)\n\n" .
+                "You can also export custom date ranges anytime from PERSYS > Reports.\n\n" .
+                "Thank you,\n" .
+                "PERSYS – Personnel Information Management System";
+
+            $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 680px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 20px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Automated Monthly Admin Reports</h2>
+    <p style="margin: 6px 0 0; font-size: 13px; color: #e9d5ff;">Reporting Period: {$safeMonthYear} ({$safePeriod})</p>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>Here are your automated monthly Excel reports for <strong>{$safeMonthYear}</strong>. Both reports are attached separately to this email for convenient review and filing:</p>
+
+    <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin: 16px 0; border: 1px solid #e5dff5;">
+      <thead>
+        <tr style="background: #f3e8ff; color: #2D0057; text-align: left;">
+          <th style="padding: 10px 12px;">Attached Excel File</th>
+          <th style="padding: 10px 12px;">Summary</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td style="padding: 10px 12px; border-top: 1px solid #ece7f8; font-weight: 700; color: #1B8A4B;">{$safeAvailFile}</td>
+          <td style="padding: 10px 12px; border-top: 1px solid #ece7f8;">{$availRowsCount} employee record(s) with available leave summary activity</td>
+        </tr>
+        <tr>
+          <td style="padding: 10px 12px; border-top: 1px solid #ece7f8; font-weight: 700; color: #1B8A4B;">{$safeLeaveFile}</td>
+          <td style="padding: 10px 12px; border-top: 1px solid #ece7f8;">{$leaveReqCount} approved leave request(s) ({$leaveRowsCount} daily row(s); {$holidaysCount} holiday(s) annotated inline)</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <p style="font-size: 13px; color: #4b5563;">Need a custom date range? You can generate manual Excel exports anytime under <strong>PERSYS &gt; Reports</strong>.</p>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 12px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+            if (enqueueEmail($recipient['email'], $subject, $bodyHtml, $bodyText, 5, $attachments) !== null) {
+                $queuedCount++;
+            }
+        }
+
         $msg = sprintf(
-            'Prepared automated Monthly Reports for %s %d (%s to %s): %d employee balance summaries and %d approved leave records ready for Excel export.',
+            'Generated %s %d Excel reports (%d available leave row(s), %d leave report row(s)) and enqueued %d email(s) with 2 separate .xlsx attachments to active Admin/Principal recipient(s).',
             $monthName,
             $year,
-            $startDate,
-            $endDate,
-            $empCount,
-            $approvedLeaveCount
+            $availRowsCount,
+            $leaveRowsCount,
+            $queuedCount
         );
 
         return [
-            'records_processed' => $totalRecords,
+            'records_processed' => $queuedCount,
             'message'           => $msg,
             'details'           => [
                 'report_month'          => $month,
@@ -364,9 +518,615 @@ final class JobManager
                 'month_name'            => $monthName,
                 'start_date'            => $startDate,
                 'end_date'              => $endDate,
-                'employees_count'       => $empCount,
-                'approved_leaves_count' => $approvedLeaveCount
+                'avail_leave_rows'      => $availRowsCount,
+                'leave_report_rows'     => $leaveRowsCount,
+                'approved_leaves_count' => $leaveReqCount,
+                'emails_enqueued'       => $queuedCount,
+                'attachments'           => [$availAttachName, $leaveAttachName],
             ]
+        ];
+    }
+
+    /**
+     * Keep only the latest $keepCount generated monthly report .xlsx files in $this->monthlyReportsDir.
+     */
+    private function rotateMonthlyReportFiles(int $keepCount = 24): int
+    {
+        $files = glob($this->monthlyReportsDir . DIRECTORY_SEPARATOR . 'monthly_*.xlsx');
+        if (!is_array($files) || count($files) <= $keepCount) {
+            return 0;
+        }
+
+        usort($files, static function (string $a, string $b): int {
+            $mtimeDiff = (@filemtime($b) ?: 0) <=> (@filemtime($a) ?: 0);
+            if ($mtimeDiff !== 0) {
+                return $mtimeDiff;
+            }
+            return strcmp(basename($b), basename($a));
+        });
+
+        $removed = 0;
+        foreach (array_slice($files, $keepCount) as $oldFile) {
+            if (@unlink($oldFile)) {
+                $removed++;
+            }
+        }
+        return $removed;
+    }
+
+    /* =========================================================================
+       JOB 1B: AUTOMATED MONTHLY PERSONNEL REPORTS (1st of Month @ 1:30 AM)
+       =========================================================================
+       Rules:
+       - Covers the full previous calendar month (1st to last day of last month).
+       - Sends ONE individual monthly summary email to EACH active employee
+         with a valid email address (even if 0 leave requests or 0 credit changes).
+       - Includes:
+           1. Service Credits Summary: Month's Earned, Month's Used, and Current
+              Overall Remaining Balance (broken down by Local, National, Wellness + Total)
+              plus earned activities during the month.
+           2. Leave Requests Summary: Total leave requests for the month + table with
+              Request #, Date Filed, Leave Type, Status, Deducted Days, and Inclusive Dates
+              with inline holiday annotations (matching the Leave Reports table).
+    */
+    private function executeAutomatedMonthlyPersonnelReports(): array
+    {
+        $now = new DateTimeImmutable('now', new DateTimeZone('Asia/Manila'));
+        $prevMonthDt = $now->modify('first day of last month');
+        $year      = (int) $prevMonthDt->format('Y');
+        $month     = (int) $prevMonthDt->format('n');
+        $monthName = $prevMonthDt->format('F');
+        $startDate = $prevMonthDt->format('Y-m-01');
+        $endDate   = $prevMonthDt->format('Y-m-t');
+        $periodLabel = sprintf('%s 1, %d – %s %d, %d', $monthName, $year, $monthName, (int) $prevMonthDt->format('t'), $year);
+
+        // Load all cached holidays from local MySQL once (offline-safe)
+        $holidayService = new HolidayService($this->pdo);
+        $allHolidays = $holidayService->getHolidaysByYear(null);
+        $holidayMap = [];
+        foreach ($allHolidays as $h) {
+            $hDate = (string) ($h['holiday_date'] ?? '');
+            $hName = trim((string) ($h['name'] ?? ''));
+            if ($hDate !== '' && $hName !== '') {
+                $holidayMap[$hDate] = $hName;
+            }
+        }
+
+        // Fetch all active employees (active account + valid email), deduplicated by employee_id
+        $empStmt = $this->pdo->query("
+            SELECT DISTINCT
+                e.employee_id,
+                e.employee_number,
+                e.first_name,
+                e.middle_name,
+                e.last_name,
+                e.deped_email,
+                e.personnel_type
+            FROM employees e
+            INNER JOIN accounts a
+                ON a.employee_id = e.employee_id
+            WHERE a.is_active = 1
+              AND e.deped_email IS NOT NULL
+              AND TRIM(e.deped_email) <> ''
+            ORDER BY e.employee_id ASC
+        ");
+        $employees = $empStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        if (empty($employees)) {
+            return [
+                'records_processed' => 0,
+                'message'           => sprintf('No active employees with valid email addresses found for %s %d personnel reports.', $monthName, $year),
+            ];
+        }
+
+        // Prepare reusable per-employee queries
+        $creditsStmt = $this->pdo->prepare("
+            SELECT
+                COALESCE(SUM(CASE
+                    WHEN t.transaction_type = 'EARNED'
+                     AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :s1 AND :e1
+                     AND (t.credit_type_id = 1 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'LOCAL')
+                    THEN t.credit_amount ELSE 0 END), 0) AS m_earned_local,
+                COALESCE(SUM(CASE
+                    WHEN t.transaction_type = 'EARNED'
+                     AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :s2 AND :e2
+                     AND (t.credit_type_id = 2 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'NATIONAL')
+                    THEN t.credit_amount ELSE 0 END), 0) AS m_earned_national,
+                COALESCE(SUM(CASE
+                    WHEN t.transaction_type = 'EARNED'
+                     AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :s3 AND :e3
+                     AND (t.credit_type_id = 3 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'WELLNESS')
+                    THEN t.credit_amount ELSE 0 END), 0) AS m_earned_wellness,
+
+                COALESCE(SUM(CASE
+                    WHEN t.transaction_type = 'DEDUCTED'
+                     AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :s4 AND :e4
+                     AND (t.credit_type_id = 1 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'LOCAL')
+                    THEN t.credit_amount ELSE 0 END), 0) AS m_used_local,
+                COALESCE(SUM(CASE
+                    WHEN t.transaction_type = 'DEDUCTED'
+                     AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :s5 AND :e5
+                     AND (t.credit_type_id = 2 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'NATIONAL')
+                    THEN t.credit_amount ELSE 0 END), 0) AS m_used_national,
+                COALESCE(SUM(CASE
+                    WHEN t.transaction_type = 'DEDUCTED'
+                     AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :s6 AND :e6
+                     AND (t.credit_type_id = 3 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'WELLNESS')
+                    THEN t.credit_amount ELSE 0 END), 0) AS m_used_wellness,
+
+                COALESCE(SUM(CASE
+                    WHEN (t.credit_type_id = 1 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'LOCAL')
+                    THEN CASE WHEN t.transaction_type = 'EARNED' THEN t.credit_amount WHEN t.transaction_type = 'DEDUCTED' THEN -t.credit_amount ELSE 0 END
+                    ELSE 0 END), 0) AS bal_local,
+                COALESCE(SUM(CASE
+                    WHEN (t.credit_type_id = 2 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'NATIONAL')
+                    THEN CASE WHEN t.transaction_type = 'EARNED' THEN t.credit_amount WHEN t.transaction_type = 'DEDUCTED' THEN -t.credit_amount ELSE 0 END
+                    ELSE 0 END), 0) AS bal_national,
+                COALESCE(SUM(CASE
+                    WHEN (t.credit_type_id = 3 OR UPPER(TRIM(COALESCE(sct.credit_type_name, ''))) = 'WELLNESS')
+                    THEN CASE WHEN t.transaction_type = 'EARNED' THEN t.credit_amount WHEN t.transaction_type = 'DEDUCTED' THEN -t.credit_amount ELSE 0 END
+                    ELSE 0 END), 0) AS bal_wellness
+            FROM service_credit_transactions t
+            LEFT JOIN service_credit_types sct
+                ON sct.credit_type_id = t.credit_type_id
+            WHERE t.employee_id = :emp_id
+        ");
+
+        $activitiesStmt = $this->pdo->prepare("
+            SELECT
+                t.activity_name,
+                COALESCE(t.activity_start_date, DATE(t.created_at)) AS act_start,
+                t.activity_end_date AS act_end,
+                t.credit_amount,
+                COALESCE(sct.credit_type_name,
+                    CASE t.credit_type_id
+                        WHEN 1 THEN 'Local'
+                        WHEN 2 THEN 'National'
+                        WHEN 3 THEN 'Wellness'
+                        ELSE 'Service Credit'
+                    END
+                ) AS pool_name
+            FROM service_credit_transactions t
+            LEFT JOIN service_credit_types sct
+                ON sct.credit_type_id = t.credit_type_id
+            WHERE t.employee_id = :emp_id
+              AND t.transaction_type = 'EARNED'
+              AND COALESCE(t.activity_start_date, DATE(t.created_at)) BETWEEN :start_date AND :end_date
+            ORDER BY COALESCE(t.activity_start_date, DATE(t.created_at)) ASC, t.transaction_id ASC
+        ");
+
+        $leavesStmt = $this->pdo->prepare("
+            SELECT
+                lr.leave_request_id,
+                lr.request_number,
+                lr.date_filed,
+                lr.start_datetime,
+                lr.end_datetime,
+                lr.total_leave_days,
+                lr.status,
+                COALESCE(lt.leave_type_name, 'Leave') AS leave_type_name,
+                sct.credit_type_name
+            FROM leave_requests lr
+            LEFT JOIN leave_types lt
+                ON lt.leave_type_id = lr.leave_type_id
+            LEFT JOIN service_credit_types sct
+                ON sct.credit_type_id = lr.credit_type_id
+            WHERE lr.employee_id = :emp_id
+              AND (
+                  DATE(lr.date_filed) BETWEEN :s1 AND :e1
+                  OR (DATE(lr.start_datetime) <= :e2 AND DATE(lr.end_datetime) >= :s2)
+              )
+            ORDER BY lr.date_filed ASC, lr.start_datetime ASC, lr.leave_request_id ASC
+        ");
+
+        $subject = sprintf('PERSYS Monthly Personnel Report — %s %d', $monthName, $year);
+        $safeMonthYear = htmlspecialchars("{$monthName} {$year}", ENT_QUOTES, 'UTF-8');
+        $safePeriod    = htmlspecialchars($periodLabel, ENT_QUOTES, 'UTF-8');
+
+        $seenEmails = [];
+        $queuedCount = 0;
+
+        foreach ($employees as $emp) {
+            $emailRaw   = trim((string) ($emp['deped_email'] ?? ''));
+            $emailLower = strtolower($emailRaw);
+            if ($emailLower === '' || !filter_var($emailRaw, FILTER_VALIDATE_EMAIL) || isset($seenEmails[$emailLower])) {
+                continue;
+            }
+            $seenEmails[$emailLower] = true;
+
+            $empId = (int) $emp['employee_id'];
+            $empNumber = trim((string) ($emp['employee_number'] ?? '—'));
+            $empName = implode(' ', array_filter([
+                trim((string) ($emp['first_name'] ?? '')),
+                trim((string) ($emp['middle_name'] ?? '')),
+                trim((string) ($emp['last_name'] ?? '')),
+            ], static fn(string $p): bool => $p !== ''));
+            if ($empName === '') {
+                $empName = 'Employee';
+            }
+
+            // 1. Service Credit totals
+            $creditsStmt->execute([
+                ':s1'     => $startDate, ':e1' => $endDate,
+                ':s2'     => $startDate, ':e2' => $endDate,
+                ':s3'     => $startDate, ':e3' => $endDate,
+                ':s4'     => $startDate, ':e4' => $endDate,
+                ':s5'     => $startDate, ':e5' => $endDate,
+                ':s6'     => $startDate, ':e6' => $endDate,
+                ':emp_id' => $empId,
+            ]);
+            $cRow = $creditsStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+            $mEarnedLocal    = (float) ($cRow['m_earned_local'] ?? 0);
+            $mEarnedNational = (float) ($cRow['m_earned_national'] ?? 0);
+            $mEarnedWellness = (float) ($cRow['m_earned_wellness'] ?? 0);
+            $mEarnedTotal    = $mEarnedLocal + $mEarnedNational + $mEarnedWellness;
+
+            $mUsedLocal    = (float) ($cRow['m_used_local'] ?? 0);
+            $mUsedNational = (float) ($cRow['m_used_national'] ?? 0);
+            $mUsedWellness = (float) ($cRow['m_used_wellness'] ?? 0);
+            $mUsedTotal    = $mUsedLocal + $mUsedNational + $mUsedWellness;
+
+            $balLocal    = max(0.0, (float) ($cRow['bal_local'] ?? 0));
+            $balNational = max(0.0, (float) ($cRow['bal_national'] ?? 0));
+            $balWellness = max(0.0, (float) ($cRow['bal_wellness'] ?? 0));
+            $balTotal    = $balLocal + $balNational + $balWellness;
+
+            // 2. Earned Service Credit Activities in the month
+            $activitiesStmt->execute([
+                ':emp_id'     => $empId,
+                ':start_date' => $startDate,
+                ':end_date'   => $endDate,
+            ]);
+            $monthActivities = $activitiesStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            // 3. Leave Requests in the month
+            $leavesStmt->execute([
+                ':emp_id' => $empId,
+                ':s1'     => $startDate, ':e1' => $endDate,
+                ':s2'     => $startDate, ':e2' => $endDate,
+            ]);
+            $monthLeaves = $leavesStmt->fetchAll(PDO::FETCH_ASSOC);
+            $leaveCount  = count($monthLeaves);
+
+            // Build HTML & plain-text sections
+            $safeEmpName = htmlspecialchars($empName, ENT_QUOTES, 'UTF-8');
+            $safeEmpNum  = htmlspecialchars($empNumber, ENT_QUOTES, 'UTF-8');
+
+            // Earned Activities HTML & Text
+            $activitiesHtml = '';
+            $activitiesText = '';
+            if (!empty($monthActivities)) {
+                $actHtmlRows = [];
+                $actTextRows = [];
+                foreach ($monthActivities as $act) {
+                    $actName = trim((string) ($act['activity_name'] ?? 'Service Credit Activity'));
+                    $actStartStr = $this->formatPrettyDate((string) ($act['act_start'] ?? ''));
+                    $actEndRaw   = trim((string) ($act['act_end'] ?? ''));
+                    $actDateFmt  = ($actEndRaw !== '' && substr($actEndRaw, 0, 10) !== substr((string) ($act['act_start'] ?? ''), 0, 10))
+                        ? ($actStartStr . ' – ' . $this->formatPrettyDate($actEndRaw))
+                        : $actStartStr;
+                    $actPool = trim((string) ($act['pool_name'] ?? 'Service Credit'));
+                    $actAmt  = number_format((float) ($act['credit_amount'] ?? 0), 2);
+
+                    $actTextRows[] = sprintf('  - %s (%s) | %s | +%s', $actName, $actDateFmt, $actPool, $actAmt);
+                    $actHtmlRows[] = sprintf(
+                        '<tr><td style="padding:8px 10px;border-bottom:1px solid #ece7f8;">%s</td><td style="padding:8px 10px;border-bottom:1px solid #ece7f8;white-space:nowrap;">%s</td><td style="padding:8px 10px;border-bottom:1px solid #ece7f8;">%s</td><td style="padding:8px 10px;border-bottom:1px solid #ece7f8;text-align:right;font-weight:700;color:#15803d;">+%s</td></tr>',
+                        htmlspecialchars($actName, ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars($actDateFmt, ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars($actPool, ENT_QUOTES, 'UTF-8'),
+                        $actAmt
+                    );
+                }
+
+                $activitiesText = "\nService Credit Activities Earned in {$monthName} {$year}:\n" . implode("\n", $actTextRows) . "\n";
+                $activitiesHtml =
+                    '<h3 style="margin:20px 0 8px;font-size:14px;color:#2D0057;">Service Credit Activities Earned (' . $safeMonthYear . ')</h3>' .
+                    '<table style="width:100%;border-collapse:collapse;font-size:12.5px;border:1px solid #e5dff5;">' .
+                    '<thead><tr style="background:#f3e8ff;color:#2D0057;text-align:left;">' .
+                    '<th style="padding:8px 10px;">Activity</th><th style="padding:8px 10px;">Date</th><th style="padding:8px 10px;">Credit Pool</th><th style="padding:8px 10px;text-align:right;">Earned</th>' .
+                    '</tr></thead><tbody>' . implode("\n", $actHtmlRows) . '</tbody></table>';
+            }
+
+            // Leave Requests HTML & Text (with inline holiday annotations!)
+            $leavesTextLines = [];
+            $leavesHtmlBlock = '';
+            if ($leaveCount === 0) {
+                $leavesTextLines[] = '  No leave requests filed or taken during this month.';
+                $leavesHtmlBlock = '<p style="margin:8px 0 0;font-size:13px;color:#6b7280;font-style:italic;">No leave requests were filed or scheduled during ' . $safeMonthYear . '.</p>';
+            } else {
+                $leaveHtmlRows = [];
+                foreach ($monthLeaves as $lr) {
+                    $reqNo       = (string) ($lr['request_number'] ?: ('#' . $lr['leave_request_id']));
+                    $dateFiled   = $this->formatPrettyDate((string) ($lr['date_filed'] ?? ''));
+                    $leaveType   = trim((string) ($lr['leave_type_name'] ?? 'Leave'));
+                    $statusRaw   = trim((string) ($lr['status'] ?? 'Pending'));
+                    $statusLow   = strtolower($statusRaw);
+                    $daysFmt     = number_format((float) ($lr['total_leave_days'] ?? 0), 2);
+
+                    $inclusiveFormatted = $this->formatInclusiveDatesWithHolidays(
+                        (string) ($lr['start_datetime'] ?? ''),
+                        (string) ($lr['end_datetime'] ?? ''),
+                        $holidayMap
+                    );
+
+                    $leavesTextLines[] = sprintf(
+                        "  - [%s] %s (%s) | Date Filed: %s | Days: %s\n    Inclusive Dates:\n    %s",
+                        $reqNo,
+                        $leaveType,
+                        $statusRaw,
+                        $dateFiled,
+                        $daysFmt,
+                        str_replace("\n", "\n    ", $inclusiveFormatted['text'])
+                    );
+
+                    $badgeStyle = 'background:#fef3c7;color:#92400e;';
+                    if ($statusLow === 'approved') {
+                        $badgeStyle = 'background:#dcfce7;color:#166534;';
+                    } elseif ($statusLow === 'disapproved' || $statusLow === 'rejected') {
+                        $badgeStyle = 'background:#fee2e2;color:#991b1b;';
+                    }
+
+                    $leaveHtmlRows[] = sprintf(
+                        '<tr>' .
+                        '<td style="padding:9px 10px;border-bottom:1px solid #ece7f8;font-weight:700;color:#2D0057;white-space:nowrap;">%s</td>' .
+                        '<td style="padding:9px 10px;border-bottom:1px solid #ece7f8;white-space:nowrap;">%s</td>' .
+                        '<td style="padding:9px 10px;border-bottom:1px solid #ece7f8;">%s</td>' .
+                        '<td style="padding:9px 10px;border-bottom:1px solid #ece7f8;">%s</td>' .
+                        '<td style="padding:9px 10px;border-bottom:1px solid #ece7f8;text-align:center;white-space:nowrap;">%s</td>' .
+                        '<td style="padding:9px 10px;border-bottom:1px solid #ece7f8;text-align:center;white-space:nowrap;"><span style="display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;%s">%s</span></td>' .
+                        '</tr>',
+                        htmlspecialchars($reqNo, ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars($dateFiled, ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars($leaveType, ENT_QUOTES, 'UTF-8'),
+                        $inclusiveFormatted['html'],
+                        $daysFmt,
+                        $badgeStyle,
+                        htmlspecialchars($statusRaw, ENT_QUOTES, 'UTF-8')
+                    );
+                }
+
+                $leavesHtmlBlock =
+                    '<table style="width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px;border:1px solid #e5dff5;">' .
+                    '<thead><tr style="background:#f3e8ff;color:#2D0057;text-align:left;">' .
+                    '<th style="padding:9px 10px;">Request #</th>' .
+                    '<th style="padding:9px 10px;">Date Filed</th>' .
+                    '<th style="padding:9px 10px;">Leave Type</th>' .
+                    '<th style="padding:9px 10px;">Inclusive Dates</th>' .
+                    '<th style="padding:9px 10px;text-align:center;">Days</th>' .
+                    '<th style="padding:9px 10px;text-align:center;">Status</th>' .
+                    '</tr></thead><tbody>' . implode("\n", $leaveHtmlRows) . '</tbody></table>';
+            }
+
+            $fEarnedTotal = number_format($mEarnedTotal, 2);
+            $fUsedTotal   = number_format($mUsedTotal, 2);
+            $fBalTotal    = number_format($balTotal, 2);
+
+            $fEarnedLocal = number_format($mEarnedLocal, 2);
+            $fEarnedNat   = number_format($mEarnedNational, 2);
+            $fEarnedWell  = number_format($mEarnedWellness, 2);
+
+            $fUsedLocal   = number_format($mUsedLocal, 2);
+            $fUsedNat     = number_format($mUsedNational, 2);
+            $fUsedWell    = number_format($mUsedWellness, 2);
+
+            $fBalLocal    = number_format($balLocal, 2);
+            $fBalNat      = number_format($balNational, 2);
+            $fBalWell     = number_format($balWellness, 2);
+
+            $bodyText =
+                "Hello {$empName} ({$empNumber}),\n\n" .
+                "Here is your Automated Monthly Personnel Summary for {$monthName} {$year} ({$periodLabel}):\n\n" .
+                "SERVICE CREDITS SUMMARY\n" .
+                "  Earned this month:       {$fEarnedTotal} (Local: {$fEarnedLocal} | National: {$fEarnedNat} | Wellness: {$fEarnedWell})\n" .
+                "  Used this month:         {$fUsedTotal} (Local: {$fUsedLocal} | National: {$fUsedNat} | Wellness: {$fUsedWell})\n" .
+                "  Current Overall Balance: {$fBalTotal} (Local: {$fBalLocal} | National: {$fBalNat} | Wellness: {$fBalWell})\n" .
+                $activitiesText . "\n" .
+                "LEAVE REQUESTS FOR {$monthName} {$year} (Total: {$leaveCount})\n" .
+                implode("\n", $leavesTextLines) . "\n\n" .
+                "You can log in to PERSYS anytime to review your full service credit history and leave requests.\n\n" .
+                "Thank you,\n" .
+                "PERSYS – Personnel Information Management System";
+
+            $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 720px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 20px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Monthly Personnel Report ({$safeMonthYear})</h2>
+    <p style="margin: 6px 0 0; font-size: 13px; color: #e9d5ff;">Period Covered: {$safePeriod}</p>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.55;">
+    <p style="margin-top: 0;">Hello <strong>{$safeEmpName}</strong> <span style="color:#6b7280;font-size:12.5px;">({$safeEmpNum})</span>,</p>
+    <p>Here is your monthly summary of service credits and leave requests for <strong>{$safeMonthYear}</strong>:</p>
+
+    <table style="width: 100%; border-collapse: separate; border-spacing: 8px 0; margin: 14px -8px 18px;">
+      <tr>
+        <td style="width: 33.3%; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 12px 14px; text-align: center;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #15803d;">Earned ({$safeMonthYear})</div>
+          <div style="font-size: 22px; font-weight: 800; color: #166534; margin-top: 4px;">{$fEarnedTotal}</div>
+        </td>
+        <td style="width: 33.3%; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 12px 14px; text-align: center;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #b91c1c;">Used ({$safeMonthYear})</div>
+          <div style="font-size: 22px; font-weight: 800; color: #991b1b; margin-top: 4px;">{$fUsedTotal}</div>
+        </td>
+        <td style="width: 33.3%; background: #faf5ff; border: 1px solid #e9d5ff; border-radius: 10px; padding: 12px 14px; text-align: center;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #6B0FBA;">Current Balance</div>
+          <div style="font-size: 22px; font-weight: 800; color: #2D0057; margin-top: 4px;">{$fBalTotal}</div>
+        </td>
+      </tr>
+    </table>
+
+    <h3 style="margin: 0 0 8px; font-size: 14px; color: #2D0057;">Service Credits Breakdown</h3>
+    <table style="width: 100%; border-collapse: collapse; font-size: 12.5px; border: 1px solid #e5dff5;">
+      <thead>
+        <tr style="background: #f3e8ff; color: #2D0057; text-align: left;">
+          <th style="padding: 8px 10px;">Credit Pool</th>
+          <th style="padding: 8px 10px; text-align: right;">Earned ({$safeMonthYear})</th>
+          <th style="padding: 8px 10px; text-align: right;">Used ({$safeMonthYear})</th>
+          <th style="padding: 8px 10px; text-align: right;">Current Balance</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; font-weight: 600;">Local</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right;">{$fEarnedLocal}</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right;">{$fUsedLocal}</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right; font-weight: 700;">{$fBalLocal}</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; font-weight: 600;">National</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right;">{$fEarnedNat}</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right;">{$fUsedNat}</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right; font-weight: 700;">{$fBalNat}</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; font-weight: 600;">Wellness</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right;">{$fEarnedWell}</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right;">{$fUsedWell}</td>
+          <td style="padding: 8px 10px; border-bottom: 1px solid #ece7f8; text-align: right; font-weight: 700;">{$fBalWell}</td>
+        </tr>
+        <tr style="background: #faf8ff;">
+          <td style="padding: 9px 10px; font-weight: 800; color: #2D0057;">Total</td>
+          <td style="padding: 9px 10px; text-align: right; font-weight: 800; color: #15803d;">{$fEarnedTotal}</td>
+          <td style="padding: 9px 10px; text-align: right; font-weight: 800; color: #b91c1c;">{$fUsedTotal}</td>
+          <td style="padding: 9px 10px; text-align: right; font-weight: 800; color: #2D0057;">{$fBalTotal}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    {$activitiesHtml}
+
+    <h3 style="margin: 22px 0 6px; font-size: 14px; color: #2D0057;">Leave Requests for {$safeMonthYear} — Total: {$leaveCount}</h3>
+    {$leavesHtmlBlock}
+
+    <p style="margin-top: 20px; font-size: 13px; color: #4b5563;">Log in to your <strong>PERSYS</strong> account anytime to view detailed balances and request statuses.</p>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 12px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+            if (enqueueEmail($emailRaw, $subject, $bodyHtml, $bodyText) !== null) {
+                $queuedCount++;
+            }
+        }
+
+        $msg = sprintf(
+            'Generated %s %d Monthly Personnel Reports and enqueued %d individual employee summary email(s).',
+            $monthName,
+            $year,
+            $queuedCount
+        );
+
+        return [
+            'records_processed' => $queuedCount,
+            'message'           => $msg,
+            'details'           => [
+                'report_month'    => $month,
+                'report_year'     => $year,
+                'month_name'      => $monthName,
+                'start_date'      => $startDate,
+                'end_date'        => $endDate,
+                'emails_enqueued' => $queuedCount,
+            ]
+        ];
+    }
+
+    private function formatPrettyDate(string $raw): string
+    {
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return '—';
+        }
+        $ymd = substr($trimmed, 0, 10);
+        $dt = DateTime::createFromFormat('!Y-m-d', $ymd);
+        if (!$dt) {
+            try {
+                $dt = new DateTime($trimmed);
+            } catch (Throwable $ignore) {
+                return $trimmed;
+            }
+        }
+        return $dt->format('M j, Y');
+    }
+
+    /**
+     * Expand a leave request's inclusive date span day-by-day and annotate any matching
+     * cached holiday inline (matching the Leave Reports table visual guide).
+     *
+     * @param array<string, string> $holidayMap Map of YYYY-MM-DD => holiday name
+     * @return array{html: string, text: string}
+     */
+    private function formatInclusiveDatesWithHolidays(
+        string $startRaw,
+        string $endRaw,
+        array $holidayMap
+    ): array {
+        $startYmd = substr(trim($startRaw), 0, 10);
+        $endYmd   = substr(trim($endRaw !== '' ? $endRaw : $startRaw), 0, 10);
+
+        $cursor  = DateTime::createFromFormat('!Y-m-d', $startYmd);
+        $finalDt = DateTime::createFromFormat('!Y-m-d', $endYmd) ?: $cursor;
+
+        if (!$cursor) {
+            return ['html' => '—', 'text' => '—'];
+        }
+        if ($finalDt < $cursor) {
+            $finalDt = clone $cursor;
+        }
+
+        $totalDays = (int) $cursor->diff($finalDt)->days + 1;
+        $htmlLines = [];
+        $textLines = [];
+
+        if ($totalDays <= 31) {
+            $safety = 0;
+            while ($cursor <= $finalDt && $safety < 35) {
+                $ymd = $cursor->format('Y-m-d');
+                $pretty = $cursor->format('M j, Y');
+                if (isset($holidayMap[$ymd])) {
+                    $hName = $holidayMap[$ymd];
+                    $textLines[] = sprintf('%s — %s (Holiday — Excluded from leave count)', $pretty, $hName);
+                    $htmlLines[] = sprintf(
+                        '<div style="margin:2px 0;"><span>%s</span> <span style="font-size:11.5px;color:#6B0FBA;font-weight:600;">— %s (Holiday — Excluded from leave count)</span></div>',
+                        htmlspecialchars($pretty, ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars($hName, ENT_QUOTES, 'UTF-8')
+                    );
+                } else {
+                    $textLines[] = $pretty;
+                    $htmlLines[] = sprintf(
+                        '<div style="margin:2px 0;">%s</div>',
+                        htmlspecialchars($pretty, ENT_QUOTES, 'UTF-8')
+                    );
+                }
+                $cursor->modify('+1 day');
+                $safety++;
+            }
+        } else {
+            // Very long leave span: show compact range + list all holidays inside the span
+            $rangeStr = $cursor->format('M j, Y') . ' – ' . $finalDt->format('M j, Y');
+            $textLines[] = $rangeStr;
+            $htmlLines[] = sprintf('<div style="margin:2px 0;font-weight:600;">%s</div>', htmlspecialchars($rangeStr, ENT_QUOTES, 'UTF-8'));
+
+            $safety = 0;
+            while ($cursor <= $finalDt && $safety < 366) {
+                $ymd = $cursor->format('Y-m-d');
+                if (isset($holidayMap[$ymd])) {
+                    $pretty = $cursor->format('M j, Y');
+                    $hName = $holidayMap[$ymd];
+                    $textLines[] = sprintf('%s — %s (Holiday — Excluded from leave count)', $pretty, $hName);
+                    $htmlLines[] = sprintf(
+                        '<div style="margin:2px 0;font-size:11.5px;color:#6B0FBA;">%s — %s (Holiday — Excluded from leave count)</div>',
+                        htmlspecialchars($pretty, ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars($hName, ENT_QUOTES, 'UTF-8')
+                    );
+                }
+                $cursor->modify('+1 day');
+                $safety++;
+            }
+        }
+
+        return [
+            'html' => implode('', $htmlLines),
+            'text' => implode("\n", $textLines),
         ];
     }
 
@@ -587,36 +1347,20 @@ final class JobManager
             $endYmd   = substr((string) ($req['end_datetime'] ?? ''), 0, 10);
             $datesFmt = ($startYmd === $endYmd) ? $startYmd : "{$startYmd} to {$endYmd}";
             $daysPend = max(0, (int) ($req['days_pending'] ?? 0));
-            $untilSt  = (int) ($req['days_until_start'] ?? 0);
-
-            $urgencyNotes = [];
-            if ($daysPend >= 2) {
-                $urgencyNotes[] = "Waiting {$daysPend} days";
-            }
-            if ($untilSt < 0) {
-                $urgencyNotes[] = 'Start date passed (' . abs($untilSt) . 'd ago)';
-            } elseif ($untilSt === 0) {
-                $urgencyNotes[] = 'Starts today';
-            } elseif ($untilSt <= 2) {
-                $urgencyNotes[] = "Starts in {$untilSt} day(s)";
-            }
-            $urgencyLabel = !empty($urgencyNotes) ? implode(' • ', $urgencyNotes) : "{$daysPend} day(s) pending";
 
             $textLines[] = sprintf(
-                "- [%s] %s | %s | Dates: %s | Pending: %d day(s) (%s)",
+                "- [%s] %s | %s | Dates: %s | Days Pending: %d",
                 $reqNo,
                 $empName,
                 $typeName,
                 $datesFmt,
-                $daysPend,
-                $urgencyLabel
+                $daysPend
             );
 
-            $safeReqNo   = htmlspecialchars($reqNo, ENT_QUOTES, 'UTF-8');
-            $safeName    = htmlspecialchars($empName, ENT_QUOTES, 'UTF-8');
-            $safeType    = htmlspecialchars($typeName, ENT_QUOTES, 'UTF-8');
-            $safeDates   = htmlspecialchars($datesFmt, ENT_QUOTES, 'UTF-8');
-            $safeUrgency = htmlspecialchars($urgencyLabel, ENT_QUOTES, 'UTF-8');
+            $safeReqNo = htmlspecialchars($reqNo, ENT_QUOTES, 'UTF-8');
+            $safeName  = htmlspecialchars($empName, ENT_QUOTES, 'UTF-8');
+            $safeType  = htmlspecialchars($typeName, ENT_QUOTES, 'UTF-8');
+            $safeDates = htmlspecialchars($datesFmt, ENT_QUOTES, 'UTF-8');
 
             $htmlRows[] = <<<HTML
 <tr>
@@ -625,7 +1369,6 @@ final class JobManager
   <td style="padding: 9px 10px; border-bottom: 1px solid #ece7f8;">{$safeType}</td>
   <td style="padding: 9px 10px; border-bottom: 1px solid #ece7f8;">{$safeDates}</td>
   <td style="padding: 9px 10px; border-bottom: 1px solid #ece7f8; text-align: center;">{$daysPend}d</td>
-  <td style="padding: 9px 10px; border-bottom: 1px solid #ece7f8; color: #92400E; font-weight: 600;">{$safeUrgency}</td>
 </tr>
 HTML;
         }
@@ -666,7 +1409,6 @@ HTML;
           <th style="padding: 9px 10px;">Leave Type</th>
           <th style="padding: 9px 10px;">Inclusive Dates</th>
           <th style="padding: 9px 10px; text-align: center;">Days Pending</th>
-          <th style="padding: 9px 10px;">Attention Note</th>
         </tr>
       </thead>
       <tbody>
@@ -730,6 +1472,7 @@ HTML;
                 subject,
                 body_html,
                 body_text,
+                attachments_json,
                 attempts,
                 max_attempts
             FROM email_queue
@@ -808,11 +1551,21 @@ HTML;
             $newAttempts = ((int) $item['attempts']) + 1;
             $maxAttempts = max(1, (int) ($item['max_attempts'] ?? 5));
 
+            $attachments = [];
+            if (!empty($item['attachments_json'])) {
+                $decodedAtt = json_decode((string) $item['attachments_json'], true);
+                if (is_array($decodedAtt)) {
+                    $attachments = $decodedAtt;
+                }
+            }
+
             $sendResult = send_raw_smtp_email(
                 (string) $item['recipient_email'],
                 (string) $item['subject'],
                 $item['body_html'] !== null ? (string) $item['body_html'] : null,
-                $item['body_text'] !== null ? (string) $item['body_text'] : null
+                $item['body_text'] !== null ? (string) $item['body_text'] : null,
+                '',
+                $attachments
             );
 
             if ($sendResult['success']) {
@@ -1138,10 +1891,19 @@ HTML;
             $results[] = $this->runJob(self::JOB_EMAIL_QUEUE, 'scheduled');
         }
 
-        // 2. Existing Job: Monthly Report Generator — 1st of month at/after 01:00 AM
+        // 2. Automated Monthly Admin Reports — 1st of month at/after 01:00 AM
         if ((int) $now->format('j') === 1 && (int) $now->format('G') >= 1) {
-            if (!$this->hasJobRunSuccessfullySince(self::JOB_MONTHLY_REPORT, $now->format('Y-m-01 00:00:00'))) {
-                $results[] = $this->runJob(self::JOB_MONTHLY_REPORT, 'scheduled');
+            if (!$this->hasJobRunSuccessfullySince(self::JOB_MONTHLY_ADMIN_REPORTS, $now->format('Y-m-01 00:00:00'))) {
+                $results[] = $this->runJob(self::JOB_MONTHLY_ADMIN_REPORTS, 'scheduled');
+            }
+        }
+
+        // 2b. Automated Monthly Personnel Reports — 1st of month at/after 01:30 AM
+        $hourNow = (int) $now->format('G');
+        $minNow  = (int) $now->format('i');
+        if ((int) $now->format('j') === 1 && ($hourNow > 1 || ($hourNow === 1 && $minNow >= 30))) {
+            if (!$this->hasJobRunSuccessfullySince(self::JOB_MONTHLY_PERSONNEL_REPORTS, $now->format('Y-m-01 00:00:00'))) {
+                $results[] = $this->runJob(self::JOB_MONTHLY_PERSONNEL_REPORTS, 'scheduled');
             }
         }
 
@@ -1172,7 +1934,33 @@ HTML;
             $results[] = $this->runJob(self::JOB_GOOGLE_CALENDAR_SYNC, 'scheduled');
         }
 
+        // 7. Job 6: Philippine Holiday Sync — Monthly on the 1st at/after 03:00 AM
+        if ((int) $now->format('j') === 1 && (int) $now->format('G') >= 3) {
+            if (!$this->hasJobRunSuccessfullySince(self::JOB_HOLIDAY_SYNC, $now->format('Y-m-01 00:00:00'))) {
+                $results[] = $this->runJob(self::JOB_HOLIDAY_SYNC, 'scheduled');
+            }
+        }
+
         return $results;
+    }
+
+    /**
+     * Execute Philippine Holiday Sync job (syncs current + next year from Nager.Date v4 API).
+     */
+    private function executePhilippineHolidaySync(): array
+    {
+        $holidayService = new HolidayService($this->pdo);
+        $res = $holidayService->syncCurrentAndNextYear();
+
+        if (empty($res['success'])) {
+            throw new RuntimeException((string) ($res['message'] ?? 'Philippine Holiday Sync failed (offline or API unreachable).'));
+        }
+
+        return [
+            'records_processed' => (int) ($res['total_synced'] ?? 0),
+            'message'           => (string) ($res['message'] ?? 'Philippine holidays synced successfully.'),
+            'details'           => $res,
+        ];
     }
 
     /**

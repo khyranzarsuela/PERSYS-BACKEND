@@ -100,51 +100,126 @@ try {
     $activitiesStmt->execute([$employeeId]);
     $rows = $activitiesStmt->fetchAll(PDO::FETCH_ASSOC);
 
-    $activities = [];
-    foreach ($rows as $row) {
-        $rawType = strtoupper(trim((string) ($row['credit_type_name'] ?? '')));
-        $typeId  = (int) ($row['credit_type_id'] ?? 0);
-
+    $resolveCreditTypeLabel = static function (?string $rawName, int $typeId): string {
+        $rawType = strtoupper(trim((string) ($rawName ?? '')));
         if ($rawType === 'LOCAL' || $typeId === 1) {
-            $creditTypeLabel = 'Local';
-        } elseif ($rawType === 'NATIONAL' || $typeId === 2) {
-            $creditTypeLabel = 'National';
-        } elseif ($rawType === 'WELLNESS' || $typeId === 3) {
-            $creditTypeLabel = 'Wellness';
-        } elseif ($rawType !== '') {
-            $creditTypeLabel = ucfirst(strtolower($rawType));
-        } else {
-            $creditTypeLabel = '—';
+            return 'Local';
         }
+        if ($rawType === 'NATIONAL' || $typeId === 2) {
+            return 'National';
+        }
+        if ($rawType === 'WELLNESS' || $typeId === 3) {
+            return 'Wellness';
+        }
+        if ($rawType !== '') {
+            return ucfirst(strtolower($rawType));
+        }
+        return '—';
+    };
 
-        $startRaw = trim((string) ($row['activity_start_date'] ?? ''));
-        $endRaw   = trim((string) ($row['activity_end_date'] ?? ''));
+    $formatDateRange = static function (?string $startRaw, ?string $endRaw): string {
+        $s = trim((string) ($startRaw ?? ''));
+        $e = trim((string) ($endRaw ?? ''));
 
-        $startFmt = $startRaw !== '' && strtotime($startRaw) !== false
-            ? date('M j, Y', strtotime($startRaw))
-            : '';
-        $endFmt = $endRaw !== '' && strtotime($endRaw) !== false
-            ? date('M j, Y', strtotime($endRaw))
-            : '';
+        $startFmt = $s !== '' && strtotime($s) !== false ? date('M j, Y', strtotime($s)) : '';
+        $endFmt   = $e !== '' && strtotime($e) !== false ? date('M j, Y', strtotime($e)) : '';
 
         if ($startFmt !== '' && $endFmt !== '' && $startFmt !== $endFmt) {
-            $dateDisplay = $startFmt . ' – ' . $endFmt;
-        } elseif ($startFmt !== '') {
-            $dateDisplay = $startFmt;
-        } elseif ($endFmt !== '') {
-            $dateDisplay = $endFmt;
-        } else {
-            $dateDisplay = '—';
+            return $startFmt . ' – ' . $endFmt;
         }
+        if ($startFmt !== '') {
+            return $startFmt;
+        }
+        if ($endFmt !== '') {
+            return $endFmt;
+        }
+        return '—';
+    };
+
+    $activities = [];
+    foreach ($rows as $row) {
+        $startRaw = trim((string) ($row['activity_start_date'] ?? ''));
+        $endRaw   = trim((string) ($row['activity_end_date'] ?? ''));
 
         $activities[] = [
             'transaction_id'      => (int) $row['transaction_id'],
             'activity_name'       => trim((string) ($row['activity_name'] ?? '')) ?: '—',
             'activity_start_date' => $startRaw,
             'activity_end_date'   => $endRaw,
-            'date_display'        => $dateDisplay,
+            'date_display'        => $formatDateRange($startRaw, $endRaw),
             'credit_amount'       => (float) ($row['credit_amount'] ?? 0),
-            'credit_type'         => $creditTypeLabel
+            'credit_type'         => $resolveCreditTypeLabel($row['credit_type_name'] ?? null, (int) ($row['credit_type_id'] ?? 0))
+        ];
+    }
+
+    // Fetch Deduction History (Approved Leave Requests deducted from this employee's service credits)
+    $deductionsStmt = $pdo->prepare("
+        SELECT
+            t.transaction_id,
+            t.credit_type_id,
+            t.leave_request_id,
+            t.activity_name,
+            t.activity_start_date,
+            t.activity_end_date,
+            t.credit_amount,
+            t.created_at,
+            sct.credit_type_name,
+            lr.request_number,
+            lr.date_filed,
+            lr.start_datetime,
+            lr.end_datetime,
+            lt.leave_type_name
+        FROM service_credit_transactions t
+        LEFT JOIN service_credit_types sct
+            ON sct.credit_type_id = t.credit_type_id
+        LEFT JOIN leave_requests lr
+            ON lr.leave_request_id = t.leave_request_id
+        LEFT JOIN leave_types lt
+            ON lt.leave_type_id = lr.leave_type_id
+        WHERE t.employee_id = ?
+          AND t.transaction_type = 'DEDUCTED'
+        ORDER BY
+            COALESCE(t.activity_start_date, DATE(lr.start_datetime), DATE(t.created_at)) DESC,
+            t.transaction_id DESC
+    ");
+    $deductionsStmt->execute([$employeeId]);
+    $deductionRows = $deductionsStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $deductions = [];
+    foreach ($deductionRows as $row) {
+        $startRaw = trim((string) ($row['activity_start_date'] ?? ''));
+        if ($startRaw === '' && !empty($row['start_datetime'])) {
+            $startRaw = substr(trim((string) $row['start_datetime']), 0, 10);
+        }
+        $endRaw = trim((string) ($row['activity_end_date'] ?? ''));
+        if ($endRaw === '' && !empty($row['end_datetime'])) {
+            $endRaw = substr(trim((string) $row['end_datetime']), 0, 10);
+        }
+
+        $reqNo = trim((string) ($row['request_number'] ?? ''));
+        $actName = trim((string) ($row['activity_name'] ?? ''));
+        if ($actName === '') {
+            $actName = $reqNo !== '' ? ('Leave deduction - ' . $reqNo) : 'Leave deduction';
+        }
+
+        $dateFiledRaw = trim((string) ($row['date_filed'] ?? ($row['created_at'] ?? '')));
+        $dateFiledFmt = $dateFiledRaw !== '' && strtotime($dateFiledRaw) !== false
+            ? date('M j, Y', strtotime($dateFiledRaw))
+            : '—';
+
+        $deductions[] = [
+            'transaction_id'      => (int) $row['transaction_id'],
+            'leave_request_id'    => $row['leave_request_id'] !== null ? (int) $row['leave_request_id'] : null,
+            'request_number'      => $reqNo !== '' ? $reqNo : null,
+            'leave_type_name'     => trim((string) ($row['leave_type_name'] ?? '')) ?: null,
+            'activity_name'       => $actName,
+            'date_filed_display'  => $dateFiledFmt,
+            'activity_start_date' => $startRaw,
+            'activity_end_date'   => $endRaw,
+            'date_display'        => $formatDateRange($startRaw, $endRaw),
+            'credit_amount'       => (float) ($row['credit_amount'] ?? 0),
+            'credit_type'         => $resolveCreditTypeLabel($row['credit_type_name'] ?? null, (int) ($row['credit_type_id'] ?? 0)),
+            'status'              => 'DEDUCTED'
         ];
     }
 
@@ -156,7 +231,8 @@ try {
                 'employee_number' => (string) $employee['employee_number'],
                 'employee_name'   => $employeeFullName
             ],
-            'activities' => $activities
+            'activities' => $activities,
+            'deductions' => $deductions
         ]
     ]);
 } catch (Throwable $e) {

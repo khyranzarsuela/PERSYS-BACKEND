@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/ProfileMediaHelper.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -146,6 +147,7 @@ try {
     }
 
     $pdo = db();
+    ensure_account_media_columns($pdo);
     $pdo->beginTransaction();
 
     // Lock the logged-in admin's own employee & account rows
@@ -290,6 +292,9 @@ try {
         ]);
     }
 
+    // Also save any uploaded or reset Profile Picture / Banner image in `accounts`
+    $mediaResult = save_account_media_from_request($pdo, $accountId, $_FILES, $_POST);
+
     $pdo->commit();
 
     // Sync session username immediately
@@ -297,9 +302,18 @@ try {
 
     send_update_profile_json(200, [
         'success' => true,
-        'message' => 'Your profile has been updated successfully.'
+        'message' => 'Your profile has been updated successfully.',
+        'data'    => $mediaResult['meta']
     ]);
 
+} catch (InvalidArgumentException $e) {
+    if (isset($pdo) && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    send_update_profile_json(422, [
+        'success' => false,
+        'message' => $e->getMessage()
+    ]);
 } catch (PDOException $e) {
     if (isset($pdo) && $pdo->inTransaction()) {
         $pdo->rollBack();

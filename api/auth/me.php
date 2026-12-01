@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/ProfileMediaHelper.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -32,14 +33,40 @@ try {
         ]);
     }
 
+    $pdo = db();
+    $accountId = (int) $_SESSION['account_id'];
+    $employeeId = (int) $_SESSION['employee_id'];
+    $mediaMeta = get_account_media_meta($pdo, $accountId);
+
+    $firstName = '';
+    $lastName  = '';
+    try {
+        $nameStmt = $pdo->prepare('SELECT first_name, last_name FROM employees WHERE employee_id = ? LIMIT 1');
+        $nameStmt->execute([$employeeId]);
+        $empRow = $nameStmt->fetch(PDO::FETCH_ASSOC);
+        if ($empRow) {
+            $firstName = trim((string) ($empRow['first_name'] ?? ''));
+            $lastName  = trim((string) ($empRow['last_name'] ?? ''));
+        }
+    } catch (Throwable $ignore) {
+        // Non-fatal
+    }
+
     send_auth_json(200, [
         'success' => true,
         'data' => [
-            'account_id' => (int) $_SESSION['account_id'],
-            'employee_id' => (int) $_SESSION['employee_id'],
+            'account_id' => $accountId,
+            'employee_id' => $employeeId,
             'role_id' => (int) $_SESSION['role_id'],
             'role_name' => $_SESSION['role_name'],
             'username' => $_SESSION['username'],
+            'first_name' => $firstName,
+            'last_name' => $lastName,
+
+            // Profile media metadata (stored in `accounts`)
+            'has_profile_picture' => $mediaMeta['has_profile_picture'],
+            'has_profile_banner' => $mediaMeta['has_profile_banner'],
+            'media_version' => $mediaMeta['media_version'],
 
             // Switch Account & Principal Feature Flags
             'active_view' => get_active_view(),

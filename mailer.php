@@ -99,6 +99,7 @@ function ensure_email_queue_table(?PDO $pdo = null): void
             subject VARCHAR(255) NOT NULL,
             body_html MEDIUMTEXT NULL,
             body_text MEDIUMTEXT NULL,
+            attachments_json TEXT NULL,
             status ENUM('pending', 'processing', 'sent', 'failed') NOT NULL DEFAULT 'pending',
             attempts INT NOT NULL DEFAULT 0,
             max_attempts INT NOT NULL DEFAULT 5,
@@ -110,19 +111,34 @@ function ensure_email_queue_table(?PDO $pdo = null): void
             INDEX idx_email_queue_created (created_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     ");
+
+    // Idempotent upgrade for existing installations without `attachments_json`
+    try {
+        $colStmt = $pdo->query("SHOW COLUMNS FROM `email_queue` LIKE 'attachments_json'");
+        $hasAttachments = $colStmt && $colStmt->fetch() !== false;
+        if (!$hasAttachments) {
+            $pdo->exec("ALTER TABLE `email_queue` ADD COLUMN attachments_json TEXT NULL AFTER body_text");
+        }
+    } catch (Throwable $e) {
+        error_log('PERSYS EmailQueue attachments_json column check error: ' . $e->getMessage());
+    }
+
     $ensured = true;
 }
 
 /**
  * Enqueue an email into `email_queue` so HTTP requests never block on synchronous SMTP calls.
  * Returns the inserted queue ID on success, or null if skipped/invalid.
+ *
+ * @param array<int, string|array{path: string, name?: string}> $attachments
  */
 function enqueueEmail(
     string $recipientEmail,
     string $subject,
     ?string $bodyHtml = null,
     ?string $bodyText = null,
-    int $maxAttempts = 5
+    int $maxAttempts = 5,
+    array $attachments = []
 ): ?int {
     $recipientEmail = trim($recipientEmail);
     $subject = trim($subject);
@@ -147,6 +163,31 @@ function enqueueEmail(
 
     $maxAttempts = max(1, min(10, $maxAttempts));
 
+    $normalizedAttachments = [];
+    foreach ($attachments as $att) {
+        if (is_string($att) && trim($att) !== '') {
+            $normalizedAttachments[] = [
+                'path' => trim($att),
+                'name' => basename(trim($att)),
+            ];
+        } elseif (is_array($att) && !empty($att['path'])) {
+            $path = trim((string) $att['path']);
+            if ($path !== '') {
+                $name = isset($att['name']) && trim((string) $att['name']) !== ''
+                    ? trim((string) $att['name'])
+                    : basename($path);
+                $normalizedAttachments[] = [
+                    'path' => $path,
+                    'name' => $name,
+                ];
+            }
+        }
+    }
+
+    $attachmentsJson = !empty($normalizedAttachments)
+        ? json_encode($normalizedAttachments, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+        : null;
+
     try {
         $pdo = db();
         ensure_email_queue_table($pdo);
@@ -157,6 +198,7 @@ function enqueueEmail(
                 subject,
                 body_html,
                 body_text,
+                attachments_json,
                 status,
                 attempts,
                 max_attempts,
@@ -164,7 +206,7 @@ function enqueueEmail(
                 next_retry_at,
                 created_at,
                 sent_at
-            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NOW(), NULL)
+            ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NOW(), NULL)
         ");
 
         $stmt->execute([
@@ -172,6 +214,7 @@ function enqueueEmail(
             $subject,
             $bodyHtml,
             $bodyText,
+            $attachmentsJson,
             $maxAttempts
         ]);
 
@@ -185,6 +228,7 @@ function enqueueEmail(
 /**
  * Low-level synchronous SMTP dispatch used by Job 3 (Email Queue & Auto-Retry Worker).
  *
+ * @param array<int, string|array{path: string, name?: string}> $attachments
  * @return array{success: bool, error: ?string}
  */
 function send_raw_smtp_email(
@@ -192,7 +236,8 @@ function send_raw_smtp_email(
     string $subject,
     ?string $bodyHtml = null,
     ?string $bodyText = null,
-    string $recipientName = ''
+    string $recipientName = '',
+    array $attachments = []
 ): array {
     $recipientEmail = trim($recipientEmail);
 
@@ -219,6 +264,7 @@ function send_raw_smtp_email(
         ];
     }
 
+    $mail = null;
     try {
         $mail = new PHPMailer(true);
         $mail->isSMTP();
@@ -249,16 +295,54 @@ function send_raw_smtp_email(
             $mail->Body = (string) $bodyText;
         }
 
+        // Attach any specified files (e.g. separate Excel reports for Automated Monthly Admin Reports)
+        foreach ($attachments as $att) {
+            $attPath = is_string($att) ? trim($att) : trim((string) ($att['path'] ?? ''));
+            $attName = is_array($att) && !empty($att['name'])
+                ? trim((string) $att['name'])
+                : basename($attPath);
+
+            if ($attPath === '') {
+                continue;
+            }
+            if (!is_file($attPath) || !is_readable($attPath)) {
+                return [
+                    'success' => false,
+                    'error'   => sprintf('Email attachment missing or unreadable: %s', $attName ?: $attPath)
+                ];
+            }
+            $mail->addAttachment($attPath, $attName);
+        }
+
         $sent = $mail->send();
         return [
             'success' => (bool) $sent,
             'error'   => $sent ? null : 'PHPMailer returned false.'
         ];
     } catch (PHPMailerException $e) {
-        error_log(sprintf('PERSYS Mailer PHPMailerException for "%s": %s', $recipientEmail, $e->getMessage()));
+        $errMsg = trim($e->getMessage());
+        if ($mail instanceof PHPMailer) {
+            try {
+                $smtpErr = $mail->getSMTPInstance()->getError();
+                if (is_array($smtpErr)) {
+                    $code   = trim((string) ($smtpErr['smtp_code'] ?? ''));
+                    $codeEx = trim((string) ($smtpErr['smtp_code_ex'] ?? ''));
+                    $detail = trim((string) ($smtpErr['detail'] ?? ''));
+                    $extraParts = array_filter([$code, $codeEx, $detail], static fn(string $p): bool => $p !== '');
+                    if (!empty($extraParts)) {
+                        $extraStr = preg_replace('/\s+/', ' ', implode(' ', $extraParts));
+                        if ($extraStr !== '' && stripos($errMsg, $extraStr) === false) {
+                            $errMsg .= ' [' . $extraStr . ']';
+                        }
+                    }
+                }
+            } catch (Throwable $ignore) {
+            }
+        }
+        error_log(sprintf('PERSYS Mailer PHPMailerException for "%s": %s', $recipientEmail, $errMsg));
         return [
             'success' => false,
-            'error'   => $e->getMessage()
+            'error'   => $errMsg
         ];
     } catch (Throwable $e) {
         error_log(sprintf('PERSYS Mailer Error for "%s": %s', $recipientEmail, $e->getMessage()));

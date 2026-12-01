@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/HolidayService.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -93,18 +94,40 @@ try {
             : false;
         $startDate     = trim((string) ($input['start_date']       ?? ''));
         $endDate       = trim((string) ($input['end_date']         ?? ''));
-        $totalDays     = isset($input['total_leave_days'])
-            ? filter_var($input['total_leave_days'], FILTER_VALIDATE_FLOAT)
-            : false;
         $reasonDetails = trim((string) ($input['reason_details']   ?? ''));
 
-        if (!$leaveTypeId || $startDate === '' || $endDate === ''
-                || $totalDays === false || $totalDays <= 0) {
+        if (!$leaveTypeId || $startDate === '' || $endDate === '') {
             send_request_json(422, [
                 'success' => false,
-                'message' => 'Leave type, dates, and total days are required and total days must be at least 1.'
+                'message' => 'Leave type, start date, and end date are required.'
             ]);
         }
+
+        // Compute exact net working days using local MySQL `holidays` cache
+        // (excludes Saturday, Sunday, and any cached official/manual holiday)
+        $holidayService = new HolidayService($pdo);
+        try {
+            $leaveCalc = $holidayService->calculateLeaveDays($startDate, $endDate);
+        } catch (InvalidArgumentException $e) {
+            send_request_json(422, [
+                'success' => false,
+                'message' => $e->getMessage()
+            ]);
+        }
+
+        // Guard 1: Block leave requests with 0 working days (holiday-only or weekend-only span)
+        if ((int) $leaveCalc['net_working_days'] <= 0) {
+            send_request_json(422, [
+                'success' => false,
+                'message' => HolidayService::buildZeroWorkingDaysMessage($leaveCalc),
+                'data'    => $leaveCalc
+            ]);
+        }
+
+        // Guard 2: Authoritatively use net working days for deduction & policy checks
+        $startDate = $leaveCalc['start_date'];
+        $endDate   = $leaveCalc['end_date'];
+        $totalDays = (float) $leaveCalc['net_working_days'];
 
         // Validate that the chosen leave type is active and fetch its name
         $stmtCheck = $pdo->prepare(
@@ -130,7 +153,7 @@ try {
             ]);
         }
 
-        // Wellness cap — "Others" + reason contains "wellness" → max 3 days
+        // Guard 3: Working-day policy check — Wellness cap ("Others" + "wellness" → max 3 working days)
         if ($isOthers
             && stripos($reasonDetails, 'wellness') !== false
             && $totalDays > 3
@@ -138,7 +161,7 @@ try {
             send_request_json(422, [
                 'success' => false,
                 'message' => sprintf(
-                    'Wellness leave is limited to a maximum of 3 days. You requested %.0f day(s).',
+                    'Wellness leave is limited to a maximum of 3 working days. You requested %.0f working day(s).',
                     $totalDays
                 )
             ]);
@@ -184,10 +207,12 @@ try {
         }
 
         send_request_json(201, [
-            'success'        => true,
-            'message'        => 'Leave request submitted successfully.',
-            'request_number' => $reqNum,
-            'status'         => 'Pending',
+            'success'           => true,
+            'message'           => 'Leave request submitted successfully.',
+            'request_number'    => $reqNum,
+            'status'            => 'Pending',
+            'net_working_days'  => (int) $leaveCalc['net_working_days'],
+            'excluded_holidays' => $leaveCalc['excluded_holidays'],
         ]);
     }
 

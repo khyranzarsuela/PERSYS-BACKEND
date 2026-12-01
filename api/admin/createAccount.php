@@ -2,6 +2,7 @@
 
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/database.php';
+require_once dirname(__DIR__, 2) . '/ProfileMediaHelper.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -67,6 +68,7 @@ try {
     }
 
     $pdo = db();
+    ensure_account_media_columns($pdo);
 
     // Verify that the employee exists.
     $stmt = $pdo->prepare(

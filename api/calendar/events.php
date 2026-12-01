@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/GoogleCalendarService.php';
+require_once dirname(__DIR__, 2) . '/HolidayService.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -62,6 +63,56 @@ try {
 
     $calService = new GoogleCalendarService();
     $result     = $calService->getGlobalEvents($startParam, $endParam, $onlyEmployeeId);
+
+    // Append Philippine & School/Local Holidays from local MySQL `holidays` table
+    // (always works offline even when Google Calendar is in local_fallback mode)
+    try {
+        $holidayService = new HolidayService();
+        $holidays = $holidayService->getHolidaysInRange($startParam, $endParam);
+
+        $existingEvents = isset($result['events']) && is_array($result['events'])
+            ? $result['events']
+            : [];
+
+        foreach ($holidays as $h) {
+            $srcCode = strtoupper((string) ($h['source'] ?? 'API'));
+            $existingEvents[] = [
+                'id'        => 'holiday_' . $h['id'],
+                'entity_id' => (string) $h['id'],
+                'type'      => 'holiday',
+                'title'     => (string) $h['name'],
+                'start'     => (string) $h['holiday_date'],
+                'end'       => (string) $h['holiday_date'],
+                'all_day'   => true,
+                'source'    => $srcCode,
+                'details'   => [
+                    'source'       => $srcCode,
+                    'source_label' => $srcCode === 'MANUAL'
+                        ? 'School / Local Holiday'
+                        : 'Official PH Holiday',
+                    'holiday_date' => (string) $h['holiday_date'],
+                ],
+            ];
+        }
+
+        usort($existingEvents, static function (array $a, array $b): int {
+            $cmp = strcmp((string) ($a['start'] ?? ''), (string) ($b['start'] ?? ''));
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+            // Display holidays first on a given day so they stand out cleanly
+            $rankA = ($a['type'] ?? '') === 'holiday' ? 0 : 1;
+            $rankB = ($b['type'] ?? '') === 'holiday' ? 0 : 1;
+            if ($rankA !== $rankB) {
+                return $rankA <=> $rankB;
+            }
+            return strcmp((string) ($a['title'] ?? ''), (string) ($b['title'] ?? ''));
+        });
+
+        $result['events'] = $existingEvents;
+    } catch (Throwable $holErr) {
+        error_log('PERSYS calendar events holiday merge warning: ' . $holErr->getMessage());
+    }
 
     send_calendar_events_json(200, [
         'success' => true,
