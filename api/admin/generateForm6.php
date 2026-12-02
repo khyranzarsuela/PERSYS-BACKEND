@@ -10,8 +10,8 @@ use setasign\Fpdi\Fpdi;
 
 start_app_session();
 
-// Only admins may generate Form 6.
-if (!is_logged_in() || !is_active_view(VIEW_ADMIN)) {
+// Only admins may generate Form 6 (strictly Admin view, excluding Principal accounts).
+if (!is_logged_in() || !is_active_view(VIEW_ADMIN) || is_principal_admin()) {
     http_response_code(403);
     exit('Access denied.');
 }
@@ -41,10 +41,19 @@ $stmt = $pdo->prepare("
         lr.total_leave_days,
         lr.status,
         lt.leave_type_name,
+        e.employee_id,
         e.last_name,
         e.first_name,
         e.middle_name,
-        e.position
+        e.position,
+        EXISTS (
+            SELECT 1
+            FROM accounts AS a
+            INNER JOIN roles AS r
+                ON r.role_id = a.role_id
+            WHERE a.employee_id = e.employee_id
+              AND LOWER(TRIM(r.role_name)) = 'principal'
+        ) AS has_principal_role
     FROM leave_requests AS lr
     INNER JOIN employees AS e
         ON e.employee_id = lr.employee_id
@@ -62,21 +71,30 @@ if (!$request) {
 }
 
 // Form 6 is only available for Pending and Approved requests.
-if (strtolower(trim((string) $request['status'])) === 'rejected') {
+$statusNorm = strtolower(trim((string) $request['status']));
+if ($statusNorm === 'rejected' || $statusNorm === 'disapproved') {
     http_response_code(403);
     exit('Form 6 is unavailable for rejected leave requests.');
 }
 
-// ── Select PDF template based on leave type ────────────────────
+// ── Select PDF template based on leave type & applicant role/position ──
 //
-// Maternity Leave  → Form6_Maternity_Leave.pdf
-// SH Leave         → Form6_SH_Leave.pdf (principal-only, reserved for future use)
-// All other types  → Form6_Regular_Leave.pdf
+// 1. Maternity Leave (any employee, including Principal) → Form6_Maternity_Leave.pdf
+// 2. Principal / School Head (all other leave types)     → Form6_SH_Leave.pdf
+// 3. All other employees & leave types                   → Form6_Regular_Leave.pdf
 //
-$leaveTypeNorm = strtolower(trim($request['leave_type_name']));
+$leaveTypeNorm    = strtolower(trim((string) $request['leave_type_name']));
+$empPosition      = trim((string) ($request['position'] ?? ''));
+$principalKeyword = session_env('PRINCIPAL_POSITION_KEYWORD', 'Principal');
 
-$templateFile = match(true) {
+$isPrincipalApplicant =
+    ((int) ($request['has_principal_role'] ?? 0) === 1) ||
+    ($principalKeyword !== '' && $empPosition !== '' && stripos($empPosition, $principalKeyword) !== false) ||
+    ($empPosition !== '' && stripos($empPosition, 'school head') !== false);
+
+$templateFile = match (true) {
     $leaveTypeNorm === 'maternity leave' => 'Form6_Maternity_Leave.pdf',
+    $isPrincipalApplicant                => 'Form6_SH_Leave.pdf',
     default                              => 'Form6_Regular_Leave.pdf',
 };
 
@@ -105,8 +123,10 @@ $pdf->SetTextColor(0, 0, 0);
 
 // Office / Department
 $pdf->SetFont('Arial', 'B', 8);
-// $pdf->SetXY(25, 47);
-// $pdf->Write(5, 'BCSHS-SAC');
+if ($templateFile === 'Form6_SH_Leave.pdf') {
+    $pdf->SetXY(28, 45);
+    $pdf->Write(5, 'BCSHS- SAN ANTONIO CAMPUS');
+}
 
 // Employee name (Last | First | Middle)
 $pdf->SetXY(110, 45);
@@ -163,23 +183,31 @@ if ($leaveType === 'others') {
     }
 }
 
-// Total Working Days
-$pdf->SetFont('Arial', 'B', 8);
-$pdf->SetXY(43, 150);
-$pdf->Write(5, rtrim(
-    rtrim(number_format((float) $request['total_leave_days'], 2, '.', ''), '0'),
-    '.'
-));
+// Total Working Days (leave blank when optional Maternity/Paternity dates are TBD)
+$totalLeaveDaysVal = (float) ($request['total_leave_days'] ?? 0);
+if ($totalLeaveDaysVal > 0) {
+    $pdf->SetFont('Arial', 'B', 8);
+    $pdf->SetXY(43, 150);
+    $pdf->Write(5, rtrim(
+        rtrim(number_format($totalLeaveDaysVal, 2, '.', ''), '0'),
+        '.'
+    ));
+}
 
-// Inclusive Dates
-$startDate      = date('F j, Y', strtotime($request['start_datetime']));
-$endDate        = date('F j, Y', strtotime($request['end_datetime']));
-$inclusiveDates = $startDate === $endDate
-    ? $startDate
-    : $startDate . ' - ' . $endDate;
+// Inclusive Dates (leave blank when start/end dates are NULL/TBD)
+if (!empty($request['start_datetime'])) {
+    $startDate = date('F j, Y', strtotime((string) $request['start_datetime']));
+    $endDate   = !empty($request['end_datetime'])
+        ? date('F j, Y', strtotime((string) $request['end_datetime']))
+        : $startDate;
+    $inclusiveDates = $startDate === $endDate
+        ? $startDate
+        : $startDate . ' - ' . $endDate;
 
-$pdf->SetXY(20, 160);
-$pdf->Write(5, $inclusiveDates);
+    $pdf->SetFont('Arial', 'B', 8);
+    $pdf->SetXY(20, 160);
+    $pdf->Write(5, $inclusiveDates);
+}
 
 // ── Stream PDF inline (single clean header set + Content-Length) ──
 $safeNumber = preg_replace('/[^A-Za-z0-9_-]/', '_', (string) $request['request_number']);

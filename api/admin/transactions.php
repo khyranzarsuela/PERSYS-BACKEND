@@ -33,6 +33,14 @@ try {
     $pdo = db();
     JobManager::ensureSchema($pdo);
 
+    try {
+        $colStmt = $pdo->query("SHOW COLUMNS FROM `leave_requests` LIKE 'disapproval_notes'");
+        if (!$colStmt || $colStmt->fetch() === false) {
+            $pdo->exec("ALTER TABLE `leave_requests` ADD COLUMN `disapproval_notes` TEXT NULL DEFAULT NULL AFTER `status`");
+        }
+    } catch (Throwable $ignore) {
+    }
+
     $includeArchived = isset($_GET['include_archived']) && (string) $_GET['include_archived'] === '1';
     $archiveWhereSql = $includeArchived ? '' : 'WHERE COALESCE(lr.is_archived, 0) = 0';
 
@@ -46,6 +54,7 @@ try {
             lr.total_leave_days,
             lr.reason_details,
             lr.status,
+            lr.disapproval_notes,
             lr.credit_type_id,
             lr.reviewed_by,
             lr.reviewed_at,

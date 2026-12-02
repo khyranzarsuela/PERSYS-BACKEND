@@ -232,6 +232,7 @@ final class ReportExportHelper
                 lr.end_datetime,
                 lr.credit_type_id,
                 sct.credit_type_name,
+                lt.leave_type_name,
                 e.employee_number,
                 CONCAT(
                     e.first_name,
@@ -246,6 +247,8 @@ final class ReportExportHelper
             FROM leave_requests lr
             INNER JOIN employees e
                 ON e.employee_id = lr.employee_id
+            LEFT JOIN leave_types lt
+                ON lt.leave_type_id = lr.leave_type_id
             LEFT JOIN service_credit_types sct
                 ON sct.credit_type_id = lr.credit_type_id
             WHERE LOWER(TRIM(lr.status)) = 'approved'
@@ -279,6 +282,7 @@ final class ReportExportHelper
             $dateApplied = self::formatShortDayMonth((string) ($req['date_filed'] ?? ''));
 
             $rawCreditName = strtoupper(trim((string) ($req['credit_type_name'] ?? '')));
+            $rawLeaveType  = strtolower(trim((string) ($req['leave_type_name'] ?? '')));
             $creditTypeId  = (int) ($req['credit_type_id'] ?? 0);
             if ($rawCreditName !== '') {
                 $typeOfLeave = $rawCreditName;
@@ -288,6 +292,10 @@ final class ReportExportHelper
                 $typeOfLeave = 'NATIONAL';
             } elseif ($creditTypeId === 3) {
                 $typeOfLeave = 'WELLNESS';
+            } elseif (str_contains($rawLeaveType, 'maternity')) {
+                $typeOfLeave = 'MATERNITY';
+            } elseif (str_contains($rawLeaveType, 'paternity')) {
+                $typeOfLeave = 'PATERNITY';
             } else {
                 $typeOfLeave = 'LOCAL';
             }

@@ -401,7 +401,8 @@ function enqueue_leave_status_email(
     string $endDate,
     float $totalDays,
     string $status,
-    ?string $creditPool = null
+    ?string $creditPool = null,
+    ?string $disapprovalNotes = null
 ): bool {
     $recipientEmail = trim($recipientEmail);
     if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
@@ -416,8 +417,19 @@ function enqueue_leave_status_email(
 
     $subject = "Leave Request {$displayStatus} ({$requestNumber}) – PERSYS";
 
-    $poolNoteText = ($isApproved && $creditPool !== null && trim($creditPool) !== '')
-        ? "Deducted From: {$creditPool} Service Credits ({$daysFmt} day(s))\n"
+    $cleanNotes = $disapprovalNotes !== null ? trim($disapprovalNotes) : '';
+
+    $poolNoteText = '';
+    if ($isApproved && $creditPool !== null && trim($creditPool) !== '') {
+        if (strtoupper(trim($creditPool)) === 'NO_DEDUCTION') {
+            $poolNoteText = "Service Credit Deduction: None (No service credits deducted for {$leaveType})\n";
+        } else {
+            $poolNoteText = "Deducted From: {$creditPool} Service Credits ({$daysFmt} day(s))\n";
+        }
+    }
+
+    $notesText = (!$isApproved && $cleanNotes !== '')
+        ? "Disapproval Notes: {$cleanNotes}\n"
         : '';
 
     $bodyText =
@@ -426,7 +438,8 @@ function enqueue_leave_status_email(
         "Leave Type: {$leaveType}\n" .
         "Inclusive Dates: {$dateRange}\n" .
         "Total Days: {$daysFmt}\n" .
-        $poolNoteText . "\n" .
+        $poolNoteText .
+        $notesText . "\n" .
         "Please log in to PERSYS to view your leave request details.\n\n" .
         "Thank you,\n" .
         "PERSYS – Personnel Information Management System";
@@ -437,10 +450,23 @@ function enqueue_leave_status_email(
     $safeDates  = htmlspecialchars($dateRange, ENT_QUOTES, 'UTF-8');
     $statusColor = $isApproved ? '#166534' : '#991B1B';
     $statusBg    = $isApproved ? '#DCFCE7' : '#FEE2E2';
-    $poolHtml = ($isApproved && $creditPool !== null && trim($creditPool) !== '')
-        ? '<tr><td style="padding: 6px 0; color: #6b7280;">Deducted From:</td><td style="padding: 6px 0; font-weight: 700;">' .
-          htmlspecialchars($creditPool, ENT_QUOTES, 'UTF-8') . " ({$daysFmt} day(s))</td></tr>"
-        : '';
+
+    $poolHtml = '';
+    if ($isApproved && $creditPool !== null && trim($creditPool) !== '') {
+        if (strtoupper(trim($creditPool)) === 'NO_DEDUCTION') {
+            $poolHtml = '<tr><td style="padding: 6px 0; color: #6b7280;">Service Credit Deduction:</td><td style="padding: 6px 0; font-weight: 700; color: #166534;">No deduction (Statutory Leave)</td></tr>';
+        } else {
+            $poolHtml = '<tr><td style="padding: 6px 0; color: #6b7280;">Deducted From:</td><td style="padding: 6px 0; font-weight: 700;">' .
+                htmlspecialchars($creditPool, ENT_QUOTES, 'UTF-8') . " ({$daysFmt} day(s))</td></tr>";
+        }
+    }
+
+    $notesHtml = '';
+    if (!$isApproved && $cleanNotes !== '') {
+        $safeNotes = nl2br(htmlspecialchars($cleanNotes, ENT_QUOTES, 'UTF-8'));
+        $notesHtml = '<div style="margin: 14px 0; padding: 12px 14px; border-radius: 8px; background: #FEF2F2; border-left: 4px solid #DC2626; color: #7F1D1D; font-size: 13.5px;">' .
+            '<strong style="display:block; margin-bottom: 4px;">Disapproval Notes:</strong>' . $safeNotes . '</div>';
+    }
 
     $bodyHtml = <<<HTML
 <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
@@ -456,11 +482,12 @@ function enqueue_leave_status_email(
       </span>
     </p>
     <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin: 14px 0;">
-      <tr><td style="padding: 6px 0; color: #6b7280; width: 140px;">Leave Type:</td><td style="padding: 6px 0; font-weight: 700;">{$safeType}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280; width: 150px;">Leave Type:</td><td style="padding: 6px 0; font-weight: 700;">{$safeType}</td></tr>
       <tr><td style="padding: 6px 0; color: #6b7280;">Inclusive Dates:</td><td style="padding: 6px 0; font-weight: 700;">{$safeDates}</td></tr>
       <tr><td style="padding: 6px 0; color: #6b7280;">Total Days:</td><td style="padding: 6px 0; font-weight: 700;">{$daysFmt}</td></tr>
       {$poolHtml}
     </table>
+    {$notesHtml}
     <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
   </div>
 </div>

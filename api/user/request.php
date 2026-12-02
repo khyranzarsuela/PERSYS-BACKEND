@@ -33,6 +33,63 @@ $empId = (int) $_SESSION['employee_id'];
 try {
     $pdo = db();
 
+    try {
+        $colStmt = $pdo->query("SHOW COLUMNS FROM `leave_requests` LIKE 'disapproval_notes'");
+        if (!$colStmt || $colStmt->fetch() === false) {
+            $pdo->exec("ALTER TABLE `leave_requests` ADD COLUMN `disapproval_notes` TEXT NULL DEFAULT NULL AFTER `status`");
+        }
+        $startColStmt = $pdo->query("SHOW COLUMNS FROM `leave_requests` LIKE 'start_datetime'");
+        $startCol = $startColStmt ? $startColStmt->fetch(PDO::FETCH_ASSOC) : null;
+        if (is_array($startCol) && strtoupper((string) ($startCol['Null'] ?? '')) === 'NO') {
+            $pdo->exec("
+                ALTER TABLE `leave_requests`
+                    MODIFY COLUMN `start_datetime` DATETIME NULL DEFAULT NULL,
+                    MODIFY COLUMN `end_datetime` DATETIME NULL DEFAULT NULL
+            ");
+        }
+
+        // Ensure `chk_leave_days` allows 0.00 (for Maternity/Paternity TBD requests)
+        $createRow = $pdo->query("SHOW CREATE TABLE `leave_requests`")->fetch(PDO::FETCH_ASSOC);
+        $createSql = (string) ($createRow['Create Table'] ?? '');
+        if ($createSql !== '' && preg_match('/CONSTRAINT\s+`?chk_leave_days`?\s+CHECK\s*\([^)]*>\s*0\s*\)/i', $createSql)) {
+            try {
+                $pdo->exec("ALTER TABLE `leave_requests` DROP CONSTRAINT `chk_leave_days`");
+            } catch (Throwable $ignoreDrop1) {
+                try {
+                    $pdo->exec("ALTER TABLE `leave_requests` DROP CHECK `chk_leave_days`");
+                } catch (Throwable $ignoreDrop2) {
+                }
+            }
+            try {
+                $pdo->exec("ALTER TABLE `leave_requests` ADD CONSTRAINT `chk_leave_days` CHECK (`total_leave_days` >= 0)");
+            } catch (Throwable $ignoreAdd) {
+            }
+        }
+        if ($createSql !== '' && preg_match('/CONSTRAINT\s+`?chk_leave_dates`?\s+CHECK\s*\(\s*`?end_datetime`?\s*>=\s*`?start_datetime`?\s*\)/i', $createSql)) {
+            try {
+                $pdo->exec("ALTER TABLE `leave_requests` DROP CONSTRAINT `chk_leave_dates`");
+            } catch (Throwable $ignoreDrop3) {
+                try {
+                    $pdo->exec("ALTER TABLE `leave_requests` DROP CHECK `chk_leave_dates`");
+                } catch (Throwable $ignoreDrop4) {
+                }
+            }
+            try {
+                $pdo->exec("
+                    ALTER TABLE `leave_requests`
+                    ADD CONSTRAINT `chk_leave_dates` CHECK (
+                        `start_datetime` IS NULL
+                        OR `end_datetime` IS NULL
+                        OR `end_datetime` >= `start_datetime`
+                    )
+                ");
+            } catch (Throwable $ignoreAdd2) {
+            }
+        }
+    } catch (Throwable $schemaErr) {
+        error_log('PERSYS leave_requests auto-schema check warning: ' . $schemaErr->getMessage());
+    }
+
     // ── GET — fetch leave types + all requests for this employee ──
     if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
@@ -56,6 +113,8 @@ try {
                 lr.end_datetime,
                 lr.total_leave_days,
                 lr.status,
+                lr.disapproval_notes,
+                lr.credit_type_id,
                 lt.leave_type_name
              FROM leave_requests lr
              INNER JOIN leave_types lt
@@ -96,40 +155,14 @@ try {
         $endDate       = trim((string) ($input['end_date']         ?? ''));
         $reasonDetails = trim((string) ($input['reason_details']   ?? ''));
 
-        if (!$leaveTypeId || $startDate === '' || $endDate === '') {
+        if (!$leaveTypeId) {
             send_request_json(422, [
                 'success' => false,
-                'message' => 'Leave type, start date, and end date are required.'
+                'message' => 'Please select a leave type.'
             ]);
         }
 
-        // Compute exact net working days using local MySQL `holidays` cache
-        // (excludes Saturday, Sunday, and any cached official/manual holiday)
-        $holidayService = new HolidayService($pdo);
-        try {
-            $leaveCalc = $holidayService->calculateLeaveDays($startDate, $endDate);
-        } catch (InvalidArgumentException $e) {
-            send_request_json(422, [
-                'success' => false,
-                'message' => $e->getMessage()
-            ]);
-        }
-
-        // Guard 1: Block leave requests with 0 working days (holiday-only or weekend-only span)
-        if ((int) $leaveCalc['net_working_days'] <= 0) {
-            send_request_json(422, [
-                'success' => false,
-                'message' => HolidayService::buildZeroWorkingDaysMessage($leaveCalc),
-                'data'    => $leaveCalc
-            ]);
-        }
-
-        // Guard 2: Authoritatively use net working days for deduction & policy checks
-        $startDate = $leaveCalc['start_date'];
-        $endDate   = $leaveCalc['end_date'];
-        $totalDays = (float) $leaveCalc['net_working_days'];
-
-        // Validate that the chosen leave type is active and fetch its name
+        // Validate that the chosen leave type is active and fetch its name first
         $stmtCheck = $pdo->prepare(
             "SELECT leave_type_name FROM leave_types
              WHERE leave_type_id = ? AND is_active = 1"
@@ -144,8 +177,59 @@ try {
             ]);
         }
 
+        $leaveTypeLow        = strtolower(trim((string) $leaveTypeName));
+        $isOptionalDateLeave = str_contains($leaveTypeLow, 'maternity') || str_contains($leaveTypeLow, 'paternity');
+
+        $startDatetimeVal = null;
+        $endDatetimeVal   = null;
+        $totalDays        = 0.0;
+        $excludedHolidays = [];
+
+        if ($isOptionalDateLeave && $startDate === '' && $endDate === '') {
+            // Maternity / Paternity Leave submitted without fixed dates (TBD)
+            $startDatetimeVal = null;
+            $endDatetimeVal   = null;
+            $totalDays        = 0.0;
+        } else {
+            if ($startDate === '' || $endDate === '') {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => $isOptionalDateLeave
+                        ? 'Please provide both Start Date and End Date, or leave both blank.'
+                        : 'Leave type, start date, and end date are required.'
+                ]);
+            }
+
+            // Compute exact net working days using local MySQL `holidays` cache
+            // (excludes Saturday, Sunday, and any cached official/manual holiday)
+            $holidayService = new HolidayService($pdo);
+            try {
+                $leaveCalc = $holidayService->calculateLeaveDays($startDate, $endDate);
+            } catch (InvalidArgumentException $e) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => $e->getMessage()
+                ]);
+            }
+
+            // Guard 1: Block leave requests with 0 working days (holiday-only or weekend-only span)
+            if ((int) $leaveCalc['net_working_days'] <= 0) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => HolidayService::buildZeroWorkingDaysMessage($leaveCalc),
+                    'data'    => $leaveCalc
+                ]);
+            }
+
+            // Guard 2: Authoritatively use net working days for deduction & policy checks
+            $startDatetimeVal = $leaveCalc['start_date'] . ' 08:00:00';
+            $endDatetimeVal   = $leaveCalc['end_date']   . ' 17:00:00';
+            $totalDays        = (float) $leaveCalc['net_working_days'];
+            $excludedHolidays = $leaveCalc['excluded_holidays'];
+        }
+
         // Reason is required only when leave type is "Others"
-        $isOthers = strtolower(trim($leaveTypeName)) === 'others';
+        $isOthers = $leaveTypeLow === 'others';
         if ($isOthers && $reasonDetails === '') {
             send_request_json(422, [
                 'success' => false,
@@ -167,17 +251,13 @@ try {
             ]);
         }
 
-        // Generate request number: LR-YYYY-NNNN
+        // Generate request number: LR-YYYY-NNNN (with safe auto-retry on 1062 duplicate key)
         $year    = date('Y');
         $stmtMax = $pdo->prepare(
             "SELECT MAX(CAST(SUBSTRING_INDEX(request_number, '-', -1) AS UNSIGNED))
              FROM leave_requests
              WHERE request_number LIKE ?"
         );
-        $stmtMax->execute(['LR-' . $year . '-%']);
-        $maxSeq = (int) $stmtMax->fetchColumn();
-        $reqNum = 'LR-' . $year . '-' . str_pad((string)($maxSeq + 1), 4, '0', STR_PAD_LEFT);
-
         $stmtIns = $pdo->prepare(
             "INSERT INTO leave_requests
                (request_number, employee_id, leave_type_id, date_filed,
@@ -185,25 +265,52 @@ try {
              VALUES (?, ?, ?, CURDATE(), ?, ?, ?, ?, 'Pending')"
         );
 
-        try {
-            $stmtIns->execute([
-                $reqNum,
-                $empId,
-                $leaveTypeId,
-                $startDate . ' 08:00:00',
-                $endDate   . ' 17:00:00',
-                $totalDays,
-                $reasonDetails,
-            ]);
-        } catch (PDOException $e) {
-            // UNIQUE constraint: request_number race condition
-            if ($e->getCode() === '23000') {
-                send_request_json(409, [
-                    'success' => false,
-                    'message' => 'A submission conflict occurred. Please try again.'
+        $reqNum = '';
+        $inserted = false;
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            $stmtMax->execute(['LR-' . $year . '-%']);
+            $maxSeq = (int) $stmtMax->fetchColumn();
+            $reqNum = 'LR-' . $year . '-' . str_pad((string) ($maxSeq + 1 + $attempt), 4, '0', STR_PAD_LEFT);
+
+            try {
+                $stmtIns->execute([
+                    $reqNum,
+                    $empId,
+                    $leaveTypeId,
+                    $startDatetimeVal,
+                    $endDatetimeVal,
+                    $totalDays,
+                    $reasonDetails,
                 ]);
+                $inserted = true;
+                break;
+            } catch (PDOException $e) {
+                $driverCode = (int) ($e->errorInfo[1] ?? 0);
+                // Only retry on genuine duplicate key (1062) for request_number
+                if ($driverCode === 1062 && $attempt < 2) {
+                    continue;
+                }
+                error_log(sprintf(
+                    'PERSYS leave_requests insert PDOException [SQLSTATE %s / Code %d]: %s',
+                    (string) $e->getCode(),
+                    $driverCode,
+                    $e->getMessage()
+                ));
+                if ($driverCode === 1062) {
+                    send_request_json(409, [
+                        'success' => false,
+                        'message' => 'A duplicate request number conflict occurred. Please try again.'
+                    ]);
+                }
+                throw $e;
             }
-            throw $e;
+        }
+
+        if (!$inserted) {
+            send_request_json(409, [
+                'success' => false,
+                'message' => 'A submission conflict occurred. Please try again.'
+            ]);
         }
 
         send_request_json(201, [
@@ -211,8 +318,8 @@ try {
             'message'           => 'Leave request submitted successfully.',
             'request_number'    => $reqNum,
             'status'            => 'Pending',
-            'net_working_days'  => (int) $leaveCalc['net_working_days'],
-            'excluded_holidays' => $leaveCalc['excluded_holidays'],
+            'net_working_days'  => (int) $totalDays,
+            'excluded_holidays' => $excludedHolidays,
         ]);
     }
 

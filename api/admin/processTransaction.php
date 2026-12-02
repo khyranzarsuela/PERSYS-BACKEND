@@ -36,11 +36,15 @@ if (!is_array($input)) {
     $input = $_POST;
 }
 
-$requestId    = isset($input['request_id'])
+$requestId        = isset($input['request_id'])
     ? filter_var($input['request_id'], FILTER_VALIDATE_INT)
     : false;
-$targetStatus = trim((string) ($input['target_status'] ?? ''));
-$adminId      = (int) ($_SESSION['account_id'] ?? 0);
+$targetStatus     = trim((string) ($input['target_status'] ?? ''));
+$disapprovalNotes = trim((string) ($input['disapproval_notes'] ?? ($input['notes'] ?? '')));
+if (strlen($disapprovalNotes) > 1000) {
+    $disapprovalNotes = substr($disapprovalNotes, 0, 1000);
+}
+$adminId          = (int) ($_SESSION['account_id'] ?? 0);
 
 if (!$adminId || !$requestId || $requestId < 1) {
     send_process_json(400, ['success' => false, 'message' => 'Invalid request or admin session.']);
@@ -50,23 +54,36 @@ if (!in_array($targetStatus, ['Approved', 'Rejected'], true)) {
     send_process_json(400, ['success' => false, 'message' => 'Choose Approved or Rejected.']);
 }
 
-$creditTypeId = null;
+$rawCreditTypeId = isset($input['credit_type_id']) && $input['credit_type_id'] !== '' && $input['credit_type_id'] !== null
+    ? filter_var($input['credit_type_id'], FILTER_VALIDATE_INT)
+    : null;
 
-if ($targetStatus === 'Approved') {
-    $creditTypeId = isset($input['credit_type_id'])
-        ? filter_var($input['credit_type_id'], FILTER_VALIDATE_INT)
-        : false;
-
-    if (!in_array($creditTypeId, [1, 2, 3], true)) {
-        send_process_json(400, [
-            'success' => false,
-            'message' => 'Select Local (1), National (2), or Wellness (3) Service Credits.'
-        ]);
+function ensure_leave_disapproval_notes_column(PDO $pdo): void
+{
+    static $checked = false;
+    if ($checked) {
+        return;
     }
+    try {
+        $colStmt = $pdo->query("SHOW COLUMNS FROM `leave_requests` LIKE 'disapproval_notes'");
+        if (!$colStmt || $colStmt->fetch() === false) {
+            $pdo->exec("ALTER TABLE `leave_requests` ADD COLUMN `disapproval_notes` TEXT NULL DEFAULT NULL AFTER `status`");
+        }
+    } catch (Throwable $e) {
+        error_log('PERSYS disapproval_notes column check error: ' . $e->getMessage());
+    }
+    $checked = true;
+}
+
+function is_no_deduction_leave_type(string $leaveTypeName): bool
+{
+    $norm = strtolower(trim($leaveTypeName));
+    return str_contains($norm, 'maternity') || str_contains($norm, 'paternity');
 }
 
 try {
     $pdo = db();
+    ensure_leave_disapproval_notes_column($pdo);
     $pdo->beginTransaction();
 
     // Lock the leave request to prevent concurrent finalization.
@@ -102,17 +119,20 @@ try {
         ]);
     }
 
-    // ── REJECTION ────────────────────────────────────────────
+    // ── REJECTION / DISAPPROVAL ──────────────────────────────
     if ($targetStatus === 'Rejected') {
+        $notesToSave = $disapprovalNotes !== '' ? $disapprovalNotes : null;
+
         $stmt = $pdo->prepare("
             UPDATE leave_requests
-            SET status      = 'Rejected',
-                reviewed_by = ?,
-                reviewed_at = NOW()
+            SET status            = 'Rejected',
+                disapproval_notes = ?,
+                reviewed_by       = ?,
+                reviewed_at       = NOW()
             WHERE leave_request_id = ?
               AND status = 'Pending'
         ");
-        $stmt->execute([$adminId, $requestId]);
+        $stmt->execute([$notesToSave, $adminId, $requestId]);
 
         if ($stmt->rowCount() !== 1) {
             throw new RuntimeException('The request could not be marked Rejected.');
@@ -129,32 +149,126 @@ try {
             }
         }
 
-        // Enqueue asynchronous leave rejection notice into email_queue
+        // Enqueue asynchronous leave disapproval notice into email_queue
         $empFullName = trim(implode(' ', array_filter([
             trim((string) ($request['first_name'] ?? '')),
             trim((string) ($request['middle_name'] ?? '')),
             trim((string) ($request['last_name'] ?? ''))
         ])));
+        $startFmtEmail = !empty($request['start_datetime'])
+            ? date('Y-m-d', strtotime((string) $request['start_datetime']))
+            : 'TBD';
+        $endFmtEmail = !empty($request['end_datetime'])
+            ? date('Y-m-d', strtotime((string) $request['end_datetime']))
+            : $startFmtEmail;
+
         enqueue_leave_status_email(
             (string) ($request['deped_email'] ?? ''),
             $empFullName,
             (string) ($request['request_number'] ?? ('#' . $requestId)),
             (string) ($request['leave_type_name'] ?? 'Leave'),
-            date('Y-m-d', strtotime((string) $request['start_datetime'])),
-            date('Y-m-d', strtotime((string) $request['end_datetime'])),
+            $startFmtEmail,
+            $endFmtEmail,
             (float) ($request['total_leave_days'] ?? 0),
             'Rejected',
-            null
+            null,
+            $notesToSave
         );
 
         send_process_json(200, [
-            'success' => true,
-            'status'  => 'Rejected',
-            'message' => 'Leave request rejected. No service credits were deducted.'
+            'success'           => true,
+            'status'            => 'Rejected',
+            'disapproval_notes' => $notesToSave,
+            'message'           => 'Leave request disapproved. No service credits were deducted.'
         ]);
     }
 
     // ── APPROVAL ─────────────────────────────────────────────
+    $leaveTypeName      = (string) ($request['leave_type_name'] ?? '');
+    $isNoDeductionLeave = is_no_deduction_leave_type($leaveTypeName);
+    $leaveDays          = (float) ($request['total_leave_days'] ?? 0);
+
+    // Rule: Maternity Leave & Paternity Leave are approved with NO service credits deduction
+    // (and may be submitted with blank/TBD dates where total_leave_days = 0)
+    if ($isNoDeductionLeave) {
+        $stmt = $pdo->prepare("
+            UPDATE leave_requests
+            SET status         = 'Approved',
+                credit_type_id = NULL,
+                reviewed_by    = ?,
+                reviewed_at    = NOW()
+            WHERE leave_request_id = ?
+              AND status = 'Pending'
+        ");
+        $stmt->execute([$adminId, $requestId]);
+
+        if ($stmt->rowCount() !== 1) {
+            throw new RuntimeException('The request could not be marked Approved.');
+        }
+
+        $pdo->commit();
+
+        // Sync approved leave request to Global Read-Only Google Calendar only if dates are set
+        if (!empty($request['start_datetime']) && !empty($request['end_datetime'])) {
+            try {
+                $calService = new GoogleCalendarService($pdo);
+                $calService->syncLeaveApproval((int) $requestId);
+            } catch (Throwable $calErr) {
+                error_log('PERSYS calendar approval sync error: ' . $calErr->getMessage());
+            }
+        }
+
+        $empFullName = trim(implode(' ', array_filter([
+            trim((string) ($request['first_name'] ?? '')),
+            trim((string) ($request['middle_name'] ?? '')),
+            trim((string) ($request['last_name'] ?? ''))
+        ])));
+        $startFmtEmail = !empty($request['start_datetime'])
+            ? date('Y-m-d', strtotime((string) $request['start_datetime']))
+            : 'TBD';
+        $endFmtEmail = !empty($request['end_datetime'])
+            ? date('Y-m-d', strtotime((string) $request['end_datetime']))
+            : $startFmtEmail;
+
+        enqueue_leave_status_email(
+            (string) ($request['deped_email'] ?? ''),
+            $empFullName,
+            (string) ($request['request_number'] ?? ('#' . $requestId)),
+            $leaveTypeName !== '' ? $leaveTypeName : 'Leave',
+            $startFmtEmail,
+            $endFmtEmail,
+            $leaveDays,
+            'Approved',
+            'NO_DEDUCTION',
+            null
+        );
+
+        send_process_json(200, [
+            'success'      => true,
+            'status'       => 'Approved',
+            'no_deduction' => true,
+            'deduction'    => 0,
+            'message'      => sprintf(
+                '%s approved with no service credits deduction.',
+                $leaveTypeName !== '' ? $leaveTypeName : 'Leave request'
+            )
+        ]);
+    }
+
+    if ($leaveDays <= 0) {
+        $pdo->rollBack();
+        throw new RuntimeException('The request has an invalid number of leave days.');
+    }
+
+    // Standard leave types require a valid service credit pool (1=Local, 2=National, 3=Wellness)
+    $creditTypeId = $rawCreditTypeId;
+    if (!in_array($creditTypeId, [1, 2, 3], true)) {
+        $pdo->rollBack();
+        send_process_json(400, [
+            'success' => false,
+            'message' => 'Select Local (1), National (2), or Wellness (3) Service Credits.'
+        ]);
+    }
 
     // Rule: Non-Teaching personnel have no National service credits (always 0, no deduction allowed)
     $empPersonnelType = trim((string) ($request['personnel_type'] ?? ''));
@@ -193,12 +307,7 @@ try {
           AND credit_type_id = ?
     ");
     $stmt->execute([$request['employee_id'], $creditTypeId]);
-    $balance   = (float) $stmt->fetchColumn();
-    $leaveDays = (float) $request['total_leave_days'];
-
-    if ($leaveDays <= 0) {
-        throw new RuntimeException('The request has an invalid number of leave days.');
-    }
+    $balance = (float) $stmt->fetchColumn();
 
     if ($balance < $leaveDays) {
         $pdo->rollBack();
@@ -282,12 +391,14 @@ try {
         date('Y-m-d', strtotime((string) $request['end_datetime'])),
         $leaveDays,
         'Approved',
-        $poolLabel
+        $poolLabel,
+        null
     );
 
     send_process_json(200, [
         'success'           => true,
         'status'            => 'Approved',
+        'no_deduction'      => false,
         'balance'           => $balance,
         'deduction'         => $leaveDays,
         'remaining_balance' => $balance - $leaveDays,
