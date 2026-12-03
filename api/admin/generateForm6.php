@@ -79,9 +79,10 @@ if ($statusNorm === 'rejected' || $statusNorm === 'disapproved') {
 
 // ── Select PDF template based on leave type & applicant role/position ──
 //
-// 1. Maternity Leave (any employee, including Principal) → Form6_Maternity_Leave.pdf
-// 2. Principal / School Head (all other leave types)     → Form6_SH_Leave.pdf
-// 3. All other employees & leave types                   → Form6_Regular_Leave.pdf
+// 1. Principal / School Head + Maternity Leave        → Form6_SH_MATERNITY_LEAVE.pdf
+// 2. Other employees + Maternity Leave                → Form6_Maternity_Leave.pdf
+// 3. Principal / School Head (all other leave types)  → Form6_SH_Leave.pdf
+// 4. All other employees & leave types                → Form6_Regular_Leave.pdf
 //
 $leaveTypeNorm    = strtolower(trim((string) $request['leave_type_name']));
 $empPosition      = trim((string) ($request['position'] ?? ''));
@@ -92,10 +93,13 @@ $isPrincipalApplicant =
     ($principalKeyword !== '' && $empPosition !== '' && stripos($empPosition, $principalKeyword) !== false) ||
     ($empPosition !== '' && stripos($empPosition, 'school head') !== false);
 
+$isMaternityLeave = ($leaveTypeNorm === 'maternity leave');
+
 $templateFile = match (true) {
-    $leaveTypeNorm === 'maternity leave' => 'Form6_Maternity_Leave.pdf',
-    $isPrincipalApplicant                => 'Form6_SH_Leave.pdf',
-    default                              => 'Form6_Regular_Leave.pdf',
+    $isPrincipalApplicant && $isMaternityLeave => 'Form6_SH_MATERNITY_LEAVE.pdf',
+    $isMaternityLeave                          => 'Form6_Maternity_Leave.pdf',
+    $isPrincipalApplicant                      => 'Form6_SH_Leave.pdf',
+    default                                    => 'Form6_Regular_Leave.pdf',
 };
 
 $templatePath = dirname(__DIR__, 2) . '/Documents/' . $templateFile;
