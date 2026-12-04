@@ -226,7 +226,175 @@ function enqueueEmail(
 }
 
 /**
- * Low-level synchronous SMTP dispatch used by Job 3 (Email Queue & Auto-Retry Worker).
+ * Send an email via Brevo Transactional Email HTTPS API v3 (port 443).
+ * Ideal for cloud platforms like Render Free Tier where outbound SMTP ports (25/465/587) are blocked.
+ *
+ * @param array<int, string|array{path: string, name?: string}> $attachments
+ * @return array{success: bool, error: ?string}
+ */
+function send_via_brevo_api(
+    string $apiKey,
+    string $senderEmail,
+    string $senderName,
+    string $recipientEmail,
+    string $subject,
+    ?string $bodyHtml = null,
+    ?string $bodyText = null,
+    string $recipientName = '',
+    array $attachments = []
+): array {
+    if ($senderEmail === '' || !filter_var($senderEmail, FILTER_VALIDATE_EMAIL)) {
+        return [
+            'success' => false,
+            'error'   => 'Brevo sender email (BREVO_SENDER_EMAIL or SMTP_USERNAME) is missing or invalid.'
+        ];
+    }
+
+    $toEntry = ['email' => $recipientEmail];
+    if (trim($recipientName) !== '') {
+        $toEntry['name'] = trim($recipientName);
+    }
+
+    $payload = [
+        'sender'  => [
+            'email' => $senderEmail,
+            'name'  => $senderName !== '' ? $senderName : 'PERSYS – Personnel Information Management System',
+        ],
+        'to'      => [$toEntry],
+        'subject' => $subject,
+    ];
+
+    $hasHtml = $bodyHtml !== null && trim($bodyHtml) !== '';
+    $hasText = $bodyText !== null && trim($bodyText) !== '';
+    if ($hasHtml) {
+        $payload['htmlContent'] = $bodyHtml;
+        $payload['textContent'] = $hasText ? $bodyText : trim(strip_tags($bodyHtml));
+    } elseif ($hasText) {
+        $payload['textContent'] = $bodyText;
+    } else {
+        $payload['textContent'] = $subject;
+    }
+
+    // Encode any file attachments as Base64 for Brevo's `attachment` array
+    $encodedAttachments = [];
+    foreach ($attachments as $att) {
+        $attPath = is_string($att) ? trim($att) : trim((string) ($att['path'] ?? ''));
+        $attName = is_array($att) && !empty($att['name'])
+            ? trim((string) $att['name'])
+            : basename($attPath);
+
+        if ($attPath === '') {
+            continue;
+        }
+        if (!is_file($attPath) || !is_readable($attPath)) {
+            return [
+                'success' => false,
+                'error'   => sprintf('Email attachment missing or unreadable: %s', $attName ?: $attPath)
+            ];
+        }
+        $bytes = @file_get_contents($attPath);
+        if (!is_string($bytes)) {
+            return [
+                'success' => false,
+                'error'   => sprintf('Failed to read email attachment: %s', $attName ?: $attPath)
+            ];
+        }
+        $encodedAttachments[] = [
+            'name'    => $attName ?: basename($attPath),
+            'content' => base64_encode($bytes),
+        ];
+    }
+    if (!empty($encodedAttachments)) {
+        $payload['attachment'] = $encodedAttachments;
+    }
+
+    $jsonBody = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if (!is_string($jsonBody)) {
+        return [
+            'success' => false,
+            'error'   => 'Failed to encode Brevo email JSON payload.'
+        ];
+    }
+
+    $endpoint = 'https://api.brevo.com/v3/smtp/email';
+
+    if (function_exists('curl_init')) {
+        $ch = curl_init($endpoint);
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => [
+                'api-key: ' . $apiKey,
+                'Content-Type: application/json',
+                'Accept: application/json',
+            ],
+            CURLOPT_POSTFIELDS     => $jsonBody,
+            CURLOPT_CONNECTTIMEOUT => 8,
+            CURLOPT_TIMEOUT        => 15,
+        ]);
+
+        $responseBody = curl_exec($ch);
+        $curlErrno    = curl_errno($ch);
+        $curlError    = curl_error($ch);
+        $httpStatus   = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($curlErrno !== 0 || !is_string($responseBody)) {
+            $errMsg = 'Brevo API connection error: ' . ($curlError !== '' ? $curlError : ('cURL errno ' . $curlErrno));
+            error_log(sprintf('PERSYS Brevo API error for "%s": %s', $recipientEmail, $errMsg));
+            return ['success' => false, 'error' => $errMsg];
+        }
+    } else {
+        $context = stream_context_create([
+            'http' => [
+                'method'        => 'POST',
+                'header'        => "api-key: {$apiKey}\r\nContent-Type: application/json\r\nAccept: application/json\r\n",
+                'content'       => $jsonBody,
+                'timeout'       => 15,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $responseBody = @file_get_contents($endpoint, false, $context);
+        $httpStatus   = 0;
+        if (isset($http_response_header) && is_array($http_response_header)) {
+            foreach ($http_response_header as $hdr) {
+                if (preg_match('/^HTTP\/\S+\s+(\d{3})/i', $hdr, $m)) {
+                    $httpStatus = (int) $m[1];
+                }
+            }
+        }
+        if (!is_string($responseBody)) {
+            $errMsg = 'Brevo API request failed (unable to reach api.brevo.com).';
+            error_log(sprintf('PERSYS Brevo API error for "%s": %s', $recipientEmail, $errMsg));
+            return ['success' => false, 'error' => $errMsg];
+        }
+    }
+
+    if ($httpStatus >= 200 && $httpStatus < 300) {
+        return ['success' => true, 'error' => null];
+    }
+
+    $decoded = json_decode($responseBody, true);
+    $apiCode = is_array($decoded) ? trim((string) ($decoded['code'] ?? '')) : '';
+    $apiMsg  = is_array($decoded) ? trim((string) ($decoded['message'] ?? '')) : trim(substr($responseBody, 0, 220));
+    $errMsg  = sprintf(
+        'Brevo API HTTP %d%s: %s',
+        $httpStatus,
+        $apiCode !== '' ? " [{$apiCode}]" : '',
+        $apiMsg !== '' ? $apiMsg : 'Unknown error'
+    );
+    error_log(sprintf('PERSYS Brevo API error for "%s": %s', $recipientEmail, $errMsg));
+
+    return ['success' => false, 'error' => $errMsg];
+}
+
+/**
+ * Low-level synchronous email dispatch used by Job 3 (Email Queue & Auto-Retry Worker),
+ * real-time Email Queue drawer, and Forgot Password OTP.
+ *
+ * Dual-mode transport:
+ *  - If BREVO_API_KEY is configured (e.g. Render staging), sends over HTTPS (port 443) via Brevo API.
+ *  - Otherwise (e.g. local school LAN XAMPP), sends via PHPMailer SMTP (Gmail).
  *
  * @param array<int, string|array{path: string, name?: string}> $attachments
  * @return array{success: bool, error: ?string}
@@ -248,14 +416,34 @@ function send_raw_smtp_email(
         ];
     }
 
-    $smtpHost = persys_env('SMTP_HOST');
-    $smtpPort = (int) persys_env('SMTP_PORT', '587');
-    $smtpUsername = persys_env('SMTP_USERNAME');
-    $smtpPassword = persys_env('SMTP_PASSWORD');
     $smtpFromName = persys_env(
         'SMTP_FROM_NAME',
         'PERSYS – Personnel Information Management System'
     );
+
+    // 1. Prefer Brevo HTTPS API (port 443) when BREVO_API_KEY is configured
+    $brevoApiKey = persys_env('BREVO_API_KEY');
+    if ($brevoApiKey !== '') {
+        $brevoSenderEmail = persys_env('BREVO_SENDER_EMAIL', persys_env('SMTP_USERNAME'));
+        $brevoSenderName  = persys_env('BREVO_SENDER_NAME', $smtpFromName);
+        return send_via_brevo_api(
+            $brevoApiKey,
+            $brevoSenderEmail,
+            $brevoSenderName,
+            $recipientEmail,
+            $subject,
+            $bodyHtml,
+            $bodyText,
+            $recipientName,
+            $attachments
+        );
+    }
+
+    // 2. Fallback to existing Gmail SMTP (used on Local / School LAN XAMPP)
+    $smtpHost = persys_env('SMTP_HOST');
+    $smtpPort = (int) persys_env('SMTP_PORT', '587');
+    $smtpUsername = persys_env('SMTP_USERNAME');
+    $smtpPassword = persys_env('SMTP_PASSWORD');
 
     if ($smtpHost === '' || $smtpPort <= 0 || $smtpUsername === '' || $smtpPassword === '') {
         return [
