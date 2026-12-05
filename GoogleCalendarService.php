@@ -1591,44 +1591,46 @@ final class GoogleCalendarService
             ];
         }
 
-        // 2. Service Credit Upload Batches in [$startYmd, $endYmd]
-        $batchStmt = $this->pdo->prepare("
-            SELECT
-                b.upload_batch_id,
-                DATE(COALESCE(b.posted_at, b.uploaded_at)) AS upload_date,
-                COUNT(DISTINCT t.employee_id) AS employee_count
-            FROM credit_upload_batches b
-            INNER JOIN service_credit_transactions t
-                ON t.upload_batch_id = b.upload_batch_id
-               AND t.transaction_type = 'EARNED'
-            WHERE DATE(COALESCE(b.posted_at, b.uploaded_at)) BETWEEN ? AND ?
-            GROUP BY b.upload_batch_id, DATE(COALESCE(b.posted_at, b.uploaded_at))
-            ORDER BY upload_date ASC, b.upload_batch_id ASC
-        ");
-        $batchStmt->execute([$startYmd, $endYmd]);
-        $batchRows = $batchStmt->fetchAll(PDO::FETCH_ASSOC);
+        // 2. Service Credit Upload Batches in [$startYmd, $endYmd] — Admin & Principal views ONLY
+        if ($onlyEmployeeId === null || $onlyEmployeeId <= 0) {
+            $batchStmt = $this->pdo->prepare("
+                SELECT
+                    b.upload_batch_id,
+                    DATE(COALESCE(b.posted_at, b.uploaded_at)) AS upload_date,
+                    COUNT(DISTINCT t.employee_id) AS employee_count
+                FROM credit_upload_batches b
+                INNER JOIN service_credit_transactions t
+                    ON t.upload_batch_id = b.upload_batch_id
+                   AND t.transaction_type = 'EARNED'
+                WHERE DATE(COALESCE(b.posted_at, b.uploaded_at)) BETWEEN ? AND ?
+                GROUP BY b.upload_batch_id, DATE(COALESCE(b.posted_at, b.uploaded_at))
+                ORDER BY upload_date ASC, b.upload_batch_id ASC
+            ");
+            $batchStmt->execute([$startYmd, $endYmd]);
+            $batchRows = $batchStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        foreach ($batchRows as $b) {
-            $bid      = (int) $b['upload_batch_id'];
-            $uDate    = self::normalizeDateYMD((string) $b['upload_date']);
-            $empCount = max(1, (int) ($b['employee_count'] ?? 1));
-            $title    = sprintf('Service Credits Uploaded (%d Employee(s))', $empCount);
+            foreach ($batchRows as $b) {
+                $bid      = (int) $b['upload_batch_id'];
+                $uDate    = self::normalizeDateYMD((string) $b['upload_date']);
+                $empCount = max(1, (int) ($b['employee_count'] ?? 1));
+                $title    = sprintf('Service Credits Uploaded (%d Employee(s))', $empCount);
 
-            $events[] = [
-                'id'            => 'local_sc_batch_' . $bid,
-                'google_id'     => null,
-                'entity_id'     => (string) $bid,
-                'title'         => $title,
-                'start'         => $uDate,
-                'end'           => $uDate,
-                'end_exclusive' => self::toExclusiveEndDate($uDate),
-                'type'          => 'service_credit_upload',
-                'sync_status'   => self::STATUS_SYNCED,
-                'details'       => [
-                    'type_label'     => 'Service Credit Upload',
-                    'employee_count' => $empCount,
-                ],
-            ];
+                $events[] = [
+                    'id'            => 'local_sc_batch_' . $bid,
+                    'google_id'     => null,
+                    'entity_id'     => (string) $bid,
+                    'title'         => $title,
+                    'start'         => $uDate,
+                    'end'           => $uDate,
+                    'end_exclusive' => self::toExclusiveEndDate($uDate),
+                    'type'          => 'service_credit_upload',
+                    'sync_status'   => self::STATUS_SYNCED,
+                    'details'       => [
+                        'type_label'     => 'Service Credit Upload',
+                        'employee_count' => $empCount,
+                    ],
+                ];
+            }
         }
 
         return $events;
@@ -1636,7 +1638,7 @@ final class GoogleCalendarService
 
     /**
      * Filter Google Calendar API events for a specific employee (User view):
-     * - Keeps all `service_credit_upload` events (global).
+     * - Excludes global `service_credit_upload` events (Admin & Principal views only).
      * - Keeps `leave` events only if they belong to $onlyEmployeeId (matched via
      *   persys_employee_id or the employee's local MySQL leave_request_id / google_event_id).
      *
@@ -1667,9 +1669,8 @@ final class GoogleCalendarService
 
         $filtered = [];
         foreach ($googleEvents as $gEv) {
-            // Global Service Credit Upload dates are visible to all users
+            // Global Service Credit Upload dates are restricted to Admin & Principal views only
             if (($gEv['type'] ?? '') === 'service_credit_upload') {
-                $filtered[] = $gEv;
                 continue;
             }
 

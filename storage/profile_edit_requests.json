@@ -82,5 +82,17 @@
         "created_at": "2026-11-28T17:49:50+08:00",
         "resolved_at": "2026-11-28T17:50:42+08:00",
         "resolved_by": "Juan Santos Dela Cruz"
+    },
+    {
+        "request_id": "REQ-20261204-001",
+        "employee_id": "EMP-2026-8941",
+        "employee_name": "Khyran Alvarez Zarsuela",
+        "category": "Employee Information",
+        "message": "plantilla number",
+        "status": "PENDING",
+        "admin_note": null,
+        "created_at": "2026-12-04T13:34:04+08:00",
+        "resolved_at": null,
+        "resolved_by": null
     }
 ]
