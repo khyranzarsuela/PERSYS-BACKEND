@@ -96,10 +96,10 @@ $isPrincipalApplicant =
 $isMaternityLeave = ($leaveTypeNorm === 'maternity leave');
 
 $templateFile = match (true) {
-    $isPrincipalApplicant && $isMaternityLeave => 'Form6_SH_MATERNITY_LEAVE.pdf',
-    $isMaternityLeave                          => 'Form6_Maternity_Leave.pdf',
-    $isPrincipalApplicant                      => 'Form6_SH_Leave.pdf',
-    default                                    => 'Form6_Regular_Leave.pdf',
+    $isPrincipalApplicant && $isMaternityLeave => 'FORM6_SH_MATERNITY_LEAVE_REQUEST.pdf',
+    $isMaternityLeave                          => 'FORM6_MATERNITY_LEAVE_REQUEST.pdf',
+    $isPrincipalApplicant                      => 'FORM6_SH_LEAVE_REQUEST.pdf',
+    default                                    => 'FORM6_REGULAR_LEAVE_REQUEST.pdf',
 };
 
 $templatePath = dirname(__DIR__, 2) . '/Documents/' . $templateFile;
@@ -127,27 +127,27 @@ $pdf->SetTextColor(0, 0, 0);
 
 // Office / Department
 $pdf->SetFont('Arial', 'B', 8);
-if ($templateFile === 'Form6_SH_Leave.pdf') {
-    $pdf->SetXY(28, 45);
+if ($templateFile === 'FORM6_SH_LEAVE_REQUEST.pdf') {
+    $pdf->SetXY(28, 54);
     $pdf->Write(5, 'BCSHS- SAN ANTONIO CAMPUS');
 }
 
 // Employee name (Last | First | Middle)
-$pdf->SetXY(110, 45);
+$pdf->SetXY(110, 54);
 $pdf->Write(5, strtoupper($request['last_name']));
 
-$pdf->SetXY(135, 45);
+$pdf->SetXY(145, 54);
 $pdf->Write(5, strtoupper($request['first_name']));
 
-$pdf->SetXY(150, 45);
+$pdf->SetXY(175, 54);
 $pdf->Write(5, strtoupper($request['middle_name'] ?? ''));
 
 // Date of Filing
-$pdf->SetXY(53, 53);
+$pdf->SetXY(53, 63);
 $pdf->Write(5, date('m/d/Y', strtotime($request['date_filed'])));
 
 // Position
-$pdf->SetXY(130, 53);
+$pdf->SetXY(130, 63);
 $pdf->Write(5, strtoupper($request['position']));
 
 // Leave type checkbox — reuses $leaveTypeNorm from template selection above
@@ -156,19 +156,19 @@ $leaveType = $leaveTypeNorm;
 $pdf->SetFont('Arial', 'B', 12);
 
 $checkboxPositions = [
-    'vacation leave'                      => [7, 70],
-    'mandatory/forced leave'              => [7, 75],
-    'sick leave'                          => [7, 80],
-    'maternity leave'                     => [7, 85],
-    'paternity leave'                     => [7, 90],
-    'special privilege leave'             => [7, 95],
-    'solo parent leave'                   => [7, 100],
-    'study leave'                         => [7, 105],
-    '10-day vawc leave'                   => [7, 110],
-    'rehabilitation privilege leave'      => [7, 115],
-    'special leave benefits for women'    => [7, 120],
-    'special emergency (calamity) leave'  => [7, 125],
-    'adoption leave'                      => [7, 130],
+    'vacation leave'                      => [8, 83],// PAST - 70 NEW - 83
+    'mandatory/forced leave'              => [8, 90],// PAST - 75 NEW - 90
+    'sick leave'                          => [8, 96], // PAST - 80NEW - 96
+    'maternity leave'                     => [8, 102],// PAST - 85 NEW - 102
+    'paternity leave'                     => [8, 108],// PAST - 90 NEW - 108
+    'special privilege leave'             => [8, 114], // PAST - 95 NEW - 114
+    'solo parent leave'                   => [8, 120], // PAST - 100 NEW - 120
+    'study leave'                         => [8, 126],// PAST - 105 NEW - 126
+    '10-day vawc leave'                   => [8, 132],// PAST - 110 NEW - 132
+    'rehabilitation privilege leave'      => [8, 138], // PAST - 115 NEW - 138
+    'special leave benefits for women'    => [8, 144], // PAST - 120 NEW - 144
+    'special emergency (calamity) leave'  => [8, 150], // PAST - 125 NEW - 150
+    'adoption leave'                      => [8, 156], // PAST - 130 NEW - 156
 ];
 
 if (isset($checkboxPositions[$leaveType])) {
@@ -182,20 +182,101 @@ if ($leaveType === 'others') {
     $otherDescription = trim($request['reason_details'] ?? '');
     if ($otherDescription !== '' && strtolower($otherDescription) !== 'n/a') {
         $pdf->SetFont('Arial', 'B', 8);
-        $pdf->SetXY(30, 140);
+        $pdf->SetXY(30, 173);
         $pdf->Write(5, $otherDescription);
     }
+}
+
+/**
+ * Convert a non-negative integer into uppercase English words (0..999,999).
+ */
+function number_to_english_words(int $num): string
+{
+    $ones = [
+        0 => 'ZERO', 1 => 'ONE', 2 => 'TWO', 3 => 'THREE', 4 => 'FOUR',
+        5 => 'FIVE', 6 => 'SIX', 7 => 'SEVEN', 8 => 'EIGHT', 9 => 'NINE',
+        10 => 'TEN', 11 => 'ELEVEN', 12 => 'TWELVE', 13 => 'THIRTEEN',
+        14 => 'FOURTEEN', 15 => 'FIFTEEN', 16 => 'SIXTEEN',
+        17 => 'SEVENTEEN', 18 => 'EIGHTEEN', 19 => 'NINETEEN',
+    ];
+    $tens = [
+        20 => 'TWENTY', 30 => 'THIRTY', 40 => 'FORTY', 50 => 'FIFTY',
+        60 => 'SIXTY', 70 => 'SEVENTY', 80 => 'EIGHTY', 90 => 'NINETY',
+    ];
+
+    if ($num < 20) {
+        return $ones[$num] ?? (string) $num;
+    }
+
+    if ($num < 100) {
+        $ten = (int) (floor($num / 10) * 10);
+        $rem = $num % 10;
+        return $rem === 0 ? $tens[$ten] : $tens[$ten] . '-' . $ones[$rem];
+    }
+
+    if ($num < 1000) {
+        $hundreds = (int) floor($num / 100);
+        $rem = $num % 100;
+        $base = $ones[$hundreds] . ' HUNDRED';
+        return $rem === 0 ? $base : $base . ' ' . number_to_english_words($rem);
+    }
+
+    $thousands = (int) floor($num / 1000);
+    $rem = $num % 1000;
+    $base = number_to_english_words($thousands) . ' THOUSAND';
+    return $rem === 0 ? $base : $base . ' ' . number_to_english_words($rem);
+}
+
+/**
+ * Format working days as "<WORDS> (<NUMBER>) DAY(S)", e.g.:
+ *   1   -> "ONE (1) DAY"
+ *   2   -> "TWO (2) DAYS"
+ *   20  -> "TWENTY (20) DAYS"
+ *   0.5 -> "HALF (0.5) DAY"
+ *   1.5 -> "ONE AND A HALF (1.5) DAYS"
+ */
+function format_working_days_in_words(float $days): string
+{
+    $numStr = rtrim(rtrim(number_format($days, 2, '.', ''), '0'), '.');
+    $intPart = (int) floor($days);
+    $fracPart = round($days - $intPart, 2);
+
+    if ($fracPart <= 0.0) {
+        $words = number_to_english_words($intPart);
+        $unit = ($intPart === 1) ? 'DAY' : 'DAYS';
+        return sprintf('%s (%s) %s', $words, $numStr, $unit);
+    }
+
+    if (abs($fracPart - 0.5) < 0.001) {
+        if ($intPart === 0) {
+            return sprintf('HALF (%s) DAY', $numStr);
+        }
+        return sprintf('%s AND A HALF (%s) DAYS', number_to_english_words($intPart), $numStr);
+    }
+
+    $digitWords = [
+        '0' => 'ZERO', '1' => 'ONE', '2' => 'TWO', '3' => 'THREE', '4' => 'FOUR',
+        '5' => 'FIVE', '6' => 'SIX', '7' => 'SEVEN', '8' => 'EIGHT', '9' => 'NINE',
+    ];
+    $parts = explode('.', $numStr);
+    $decDigits = array_map(
+        static fn(string $d): string => $digitWords[$d] ?? $d,
+        str_split($parts[1] ?? '')
+    );
+    $words = number_to_english_words($intPart) . ' POINT ' . implode(' ', $decDigits);
+    $unit = ($days <= 1.0) ? 'DAY' : 'DAYS';
+
+    return sprintf('%s (%s) %s', $words, $numStr, $unit);
 }
 
 // Total Working Days (leave blank when optional Maternity/Paternity dates are TBD)
 $totalLeaveDaysVal = (float) ($request['total_leave_days'] ?? 0);
 if ($totalLeaveDaysVal > 0) {
-    $pdf->SetFont('Arial', 'B', 8);
-    $pdf->SetXY(43, 150);
-    $pdf->Write(5, rtrim(
-        rtrim(number_format($totalLeaveDaysVal, 2, '.', ''), '0'),
-        '.'
-    ));
+    $daysDisplay = format_working_days_in_words($totalLeaveDaysVal);
+    $fontSize = strlen($daysDisplay) > 28 ? 7 : 8;
+    $pdf->SetFont('Arial', 'B', $fontSize);
+    $pdf->SetXY(13, 183);
+    $pdf->Cell(64, 5, $daysDisplay, 0, 0, 'C');
 }
 
 // Inclusive Dates (leave blank when start/end dates are NULL/TBD)
@@ -209,7 +290,7 @@ if (!empty($request['start_datetime'])) {
         : $startDate . ' - ' . $endDate;
 
     $pdf->SetFont('Arial', 'B', 8);
-    $pdf->SetXY(20, 160);
+    $pdf->SetXY(20, 195);
     $pdf->Write(5, $inclusiveDates);
 }
 

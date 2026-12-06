@@ -40,6 +40,7 @@ $requestId        = isset($input['request_id'])
     ? filter_var($input['request_id'], FILTER_VALIDATE_INT)
     : false;
 $targetStatus     = trim((string) ($input['target_status'] ?? ''));
+$allowOverride    = !empty($input['allow_override']);
 $disapprovalNotes = trim((string) ($input['disapproval_notes'] ?? ($input['notes'] ?? '')));
 if (strlen($disapprovalNotes) > 1000) {
     $disapprovalNotes = substr($disapprovalNotes, 0, 1000);
@@ -111,7 +112,10 @@ try {
         send_process_json(404, ['success' => false, 'message' => 'Leave request not found.']);
     }
 
-    if ($request['status'] !== 'Pending') {
+    $currentStatus = (string) ($request['status'] ?? '');
+    $isOverride    = $allowOverride && $currentStatus !== 'Pending';
+
+    if (!$allowOverride && $currentStatus !== 'Pending') {
         $pdo->rollBack();
         send_process_json(409, [
             'success' => false,
@@ -119,20 +123,66 @@ try {
         ]);
     }
 
+    if (!in_array($currentStatus, ['Pending', 'Approved', 'Rejected'], true)) {
+        $pdo->rollBack();
+        send_process_json(409, [
+            'success' => false,
+            'message' => 'This leave request cannot be updated from its current status.'
+        ]);
+    }
+
+    if ($currentStatus === $targetStatus) {
+        $pdo->rollBack();
+        send_process_json(409, [
+            'success' => false,
+            'message' => $targetStatus === 'Approved'
+                ? 'This leave request is already Approved.'
+                : 'This leave request is already Disapproved.'
+        ]);
+    }
+
     // ── REJECTION / DISAPPROVAL ──────────────────────────────
     if ($targetStatus === 'Rejected') {
-        $notesToSave = $disapprovalNotes !== '' ? $disapprovalNotes : null;
+        $notesToSave     = $disapprovalNotes !== '' ? $disapprovalNotes : null;
+        $refundedCredits = 0.0;
+
+        // When reversing an Approved request to Disapproved, refund any deducted service credits.
+        if ($currentStatus === 'Approved') {
+            $lockEmpStmt = $pdo->prepare(
+                "SELECT employee_id FROM employees WHERE employee_id = ? FOR UPDATE"
+            );
+            $lockEmpStmt->execute([$request['employee_id']]);
+
+            $sumStmt = $pdo->prepare("
+                SELECT COALESCE(SUM(credit_amount), 0)
+                FROM service_credit_transactions
+                WHERE leave_request_id = ?
+                  AND transaction_type = 'DEDUCTED'
+            ");
+            $sumStmt->execute([$requestId]);
+            $refundedCredits = (float) $sumStmt->fetchColumn();
+
+            if ($refundedCredits > 0) {
+                $delStmt = $pdo->prepare("
+                    DELETE FROM service_credit_transactions
+                    WHERE leave_request_id = ?
+                      AND transaction_type = 'DEDUCTED'
+                ");
+                $delStmt->execute([$requestId]);
+            }
+        }
 
         $stmt = $pdo->prepare("
             UPDATE leave_requests
             SET status            = 'Rejected',
+                credit_type_id    = NULL,
                 disapproval_notes = ?,
                 reviewed_by       = ?,
                 reviewed_at       = NOW()
             WHERE leave_request_id = ?
-              AND status = 'Pending'
+              AND status = ?
         ");
-        $stmt->execute([$notesToSave, $adminId, $requestId]);
+        $stmt->execute([$notesToSave, $adminId, $requestId, $currentStatus]);
 
         if ($stmt->rowCount() !== 1) {
             throw new RuntimeException('The request could not be marked Rejected.');
@@ -140,8 +190,8 @@ try {
 
         $pdo->commit();
 
-        // If the leave previously had a Google Calendar event, remove/cancel it non-blockingly
-        if (!empty($request['google_event_id'])) {
+        // Remove/cancel Google Calendar event if previously approved or already synced
+        if ($currentStatus === 'Approved' || !empty($request['google_event_id'])) {
             try {
                 (new GoogleCalendarService($pdo))->syncLeaveCancellation($request);
             } catch (Throwable $calErr) {
@@ -175,11 +225,24 @@ try {
             $notesToSave
         );
 
+        if ($isOverride) {
+            $respMessage = $refundedCredits > 0
+                ? sprintf(
+                    'Leave request changed to Disapproved. %.2f service credit(s) refunded.',
+                    $refundedCredits
+                )
+                : 'Leave request changed to Disapproved. No service credits needed to be refunded.';
+        } else {
+            $respMessage = 'Leave request disapproved. No service credits were deducted.';
+        }
+
         send_process_json(200, [
             'success'           => true,
             'status'            => 'Rejected',
+            'override'          => $isOverride,
+            'refunded_credits'  => $refundedCredits,
             'disapproval_notes' => $notesToSave,
-            'message'           => 'Leave request disapproved. No service credits were deducted.'
+            'message'           => $respMessage
         ]);
     }
 
@@ -193,14 +256,15 @@ try {
     if ($isNoDeductionLeave) {
         $stmt = $pdo->prepare("
             UPDATE leave_requests
-            SET status         = 'Approved',
-                credit_type_id = NULL,
-                reviewed_by    = ?,
-                reviewed_at    = NOW()
+            SET status            = 'Approved',
+                credit_type_id    = NULL,
+                disapproval_notes = NULL,
+                reviewed_by       = ?,
+                reviewed_at       = NOW()
             WHERE leave_request_id = ?
-              AND status = 'Pending'
+              AND status = ?
         ");
-        $stmt->execute([$adminId, $requestId]);
+        $stmt->execute([$adminId, $requestId, $currentStatus]);
 
         if ($stmt->rowCount() !== 1) {
             throw new RuntimeException('The request could not be marked Approved.');
@@ -246,10 +310,13 @@ try {
         send_process_json(200, [
             'success'      => true,
             'status'       => 'Approved',
+            'override'     => $isOverride,
             'no_deduction' => true,
             'deduction'    => 0,
             'message'      => sprintf(
-                '%s approved with no service credits deduction.',
+                $isOverride
+                    ? '%s changed to Approved with no service credits deduction.'
+                    : '%s approved with no service credits deduction.',
                 $leaveTypeName !== '' ? $leaveTypeName : 'Leave request'
             )
         ]);
@@ -321,21 +388,30 @@ try {
         ]);
     }
 
-    // Update the leave request to Approved.
+    // Update the leave request to Approved (clear any previous disapproval notes).
     $stmt = $pdo->prepare("
         UPDATE leave_requests
-        SET status         = 'Approved',
-            credit_type_id = ?,
-            reviewed_by    = ?,
-            reviewed_at    = NOW()
+        SET status            = 'Approved',
+            credit_type_id    = ?,
+            disapproval_notes = NULL,
+            reviewed_by       = ?,
+            reviewed_at       = NOW()
         WHERE leave_request_id = ?
-          AND status = 'Pending'
+          AND status = ?
     ");
-    $stmt->execute([$creditTypeId, $adminId, $requestId]);
+    $stmt->execute([$creditTypeId, $adminId, $requestId, $currentStatus]);
 
     if ($stmt->rowCount() !== 1) {
         throw new RuntimeException('The request could not be marked Approved.');
     }
+
+    // Defensive cleanup to guarantee no duplicate DEDUCTED rows exist for this request.
+    $cleanupStmt = $pdo->prepare("
+        DELETE FROM service_credit_transactions
+        WHERE leave_request_id = ?
+          AND transaction_type = 'DEDUCTED'
+    ");
+    $cleanupStmt->execute([$requestId]);
 
     // Record exactly one DEDUCTED transaction.
     $stmt = $pdo->prepare("
@@ -398,11 +474,20 @@ try {
     send_process_json(200, [
         'success'           => true,
         'status'            => 'Approved',
+        'override'          => $isOverride,
         'no_deduction'      => false,
+        'credit_type_id'    => $creditTypeId,
+        'credit_type_name'  => $poolLabel,
         'balance'           => $balance,
         'deduction'         => $leaveDays,
         'remaining_balance' => $balance - $leaveDays,
-        'message'           => 'Leave request approved and service credits deducted successfully.'
+        'message'           => $isOverride
+            ? sprintf(
+                'Leave request changed to Approved and %.2f %s service credit(s) deducted.',
+                $leaveDays,
+                $poolLabel
+            )
+            : 'Leave request approved and service credits deducted successfully.'
     ]);
 
 } catch (Throwable $e) {

@@ -1,1 +1,12 @@
-[]
+[
+    {
+        "user_id": 2,
+        "email": "khyranzarsuela@gmail.com",
+        "otp_hash": "$2y$10$yLh.VQiKGZUqgFLPnqBSl.YkZ89WAckerzDHzxOhFafefmQidyBSy",
+        "reset_token_hash": null,
+        "expires_at": 1796528771,
+        "last_sent_at": 1796528171,
+        "attempts": 0,
+        "verified": false
+    }
+]
