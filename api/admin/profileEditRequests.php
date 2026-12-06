@@ -124,6 +124,11 @@ try {
             'success' => false,
             'message' => $validationErr->getMessage()
         ]);
+    } catch (DomainException $conflictErr) {
+        send_admin_edit_req_json(409, [
+            'success' => false,
+            'message' => $conflictErr->getMessage()
+        ]);
     }
 
     if ($updated === null) {
@@ -133,9 +138,10 @@ try {
         ]);
     }
 
-    // Send / enqueue email notification to the personnel when the request is RESOLVED
+    // Send / enqueue email notification to the personnel when the request is RESOLVED or DECLINED
     $emailDispatched = false;
-    if (strcasecmp((string) ($updated['status'] ?? ''), 'RESOLVED') === 0) {
+    $finalStatus = strtoupper(trim((string) ($updated['status'] ?? '')));
+    if ($finalStatus === 'RESOLVED' || $finalStatus === 'DECLINED') {
         try {
             $pdo = $pdo ?? db();
             $empLookupStmt = $pdo->prepare("
@@ -163,7 +169,7 @@ try {
                     $recipientName,
                     (string) ($updated['request_id'] ?? $requestId),
                     (string) ($updated['category'] ?? 'Profile Information'),
-                    'RESOLVED',
+                    $finalStatus,
                     isset($updated['admin_note']) ? (string) $updated['admin_note'] : $adminNote,
                     $resolvedBy
                 );

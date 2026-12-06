@@ -393,6 +393,12 @@ HTACCESS;
 
             foreach ($records as $idx => $rec) {
                 if ((string) ($rec['request_id'] ?? '') === $requestId) {
+                    $existingStatus = strtoupper(trim((string) ($rec['status'] ?? 'PENDING')));
+                    if ($existingStatus === 'RESOLVED' || $existingStatus === 'DECLINED') {
+                        throw new DomainException(
+                            sprintf('Request %s is already %s and is view-only.', $requestId, $existingStatus)
+                        );
+                    }
                     $records[$idx]['status']      = $newStatus;
                     $records[$idx]['admin_note']  = $adminNote;
                     $records[$idx]['resolved_at'] = $now->format('Y-m-d\TH:i:sP');

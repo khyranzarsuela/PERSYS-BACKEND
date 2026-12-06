@@ -76,7 +76,8 @@ try {
             'personnel_type' => current_personnel_type(),
             'position' => current_employee_position(),
             'is_principal' => is_principal_admin(),
-            'principal_features' => get_principal_feature_flags()
+            'principal_features' => get_principal_feature_flags(),
+            'show_system_jobs_ui' => session_env_bool('SHOW_SYSTEM_JOBS_UI', false)
         ]
     ]);
 

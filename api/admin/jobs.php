@@ -45,12 +45,21 @@ try {
         ]);
     }
 
+    $showSystemJobsUi = session_env_bool('SHOW_SYSTEM_JOBS_UI', false);
+
     // Release PHP session lock before running jobs or database queries
     session_write_close();
 
     $manager = new JobManager();
 
     if ($method === 'GET') {
+        if (!$showSystemJobsUi) {
+            send_jobs_json(403, [
+                'success' => false,
+                'message' => 'System Jobs & Logs UI is disabled in production.'
+            ]);
+        }
+
         $page = isset($_GET['page']) ? max(1, (int) $_GET['page']) : 1;
         $perPage = isset($_GET['per_page']) ? (int) $_GET['per_page'] : 10;
         $jobFilter = isset($_GET['job_name']) ? (string) $_GET['job_name'] : null;
@@ -80,6 +89,13 @@ try {
     $action = strtolower(trim((string) ($input['action'] ?? '')));
 
     if ($action === 'run_now') {
+        if (!$showSystemJobsUi) {
+            send_jobs_json(403, [
+                'success' => false,
+                'message' => 'Manual job triggers are disabled in production.'
+            ]);
+        }
+
         $jobName = trim((string) ($input['job_name'] ?? ''));
         $definitions = JobManager::getJobDefinitions();
         if ($jobName === '' || !isset($definitions[$jobName])) {
@@ -104,6 +120,13 @@ try {
     }
 
     if ($action === 'update_settings') {
+        if (!$showSystemJobsUi) {
+            send_jobs_json(403, [
+                'success' => false,
+                'message' => 'System job settings are disabled in production.'
+            ]);
+        }
+
         if (!isset($input['archive_retention_days']) || !is_numeric($input['archive_retention_days'])) {
             send_jobs_json(422, [
                 'success' => false,
