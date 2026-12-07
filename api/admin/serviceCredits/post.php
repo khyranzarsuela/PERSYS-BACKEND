@@ -440,12 +440,9 @@ try {
         } elseif (!isset($creditTypeMap[$nature])) {
             $rowErrors[] =
                 "Service credit type {$nature} is not configured in the database.";
-        } elseif ($employee && count($rowErrors) === 0) {
-            $empRole = trim((string) ($employee['personnel_type'] ?? ''));
-            $isNonTeaching = (
-                strcasecmp($empRole, 'Non-Teaching') === 0 ||
-                strcasecmp($empRole, 'Non Teaching') === 0
-            );
+        } elseif ($employee) {
+            $empRole = strtolower(trim((string) ($employee['personnel_type'] ?? '')));
+            $isNonTeaching = in_array($empRole, ['non-teaching', 'non teaching', 'nt'], true);
 
             // Rule 1: Non-Teaching personnel cannot receive NATIONAL service credits (National is always 0)
             if ($nature === 'NATIONAL' && $isNonTeaching) {
@@ -454,7 +451,7 @@ try {
             }
 
             // Rule 2: Wellness service credits max 5.00 credits per year per employee
-            if ($nature === 'WELLNESS' && is_float($creditAmount) && $creditAmount > 0) {
+            if (count($rowErrors) === 0 && $nature === 'WELLNESS' && is_float($creditAmount) && $creditAmount > 0) {
                 $actYear = $activityStartDate !== null
                     ? (int) substr($activityStartDate, 0, 4)
                     : (int) date('Y');

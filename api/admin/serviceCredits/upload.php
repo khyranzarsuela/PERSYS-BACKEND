@@ -517,6 +517,7 @@ try {
 
         $employeeId = null;
         $databaseEmployeeName = null;
+        $employeePersonnelType = null;
 
         $employeeKey = strtolower(trim($employeeNumber));
 
@@ -527,6 +528,7 @@ try {
                 $employee = $employees[$employeeKey];
 
                 $employeeId = (int) $employee['employee_id'];
+                $employeePersonnelType = trim((string) ($employee['personnel_type'] ?? ''));
 
                 $databaseEmployeeName = trim(
                     $employee['last_name'] . ', ' .
@@ -590,11 +592,9 @@ try {
                 }
 
                 // Rule 1: Non-Teaching personnel cannot receive NATIONAL service credits (National is always 0)
-                if (
-                    $natureOfServiceCredits === 'NATIONAL' &&
-                    isset($employees[$employeeKey]) &&
-                    strcasecmp(trim((string) ($employees[$employeeKey]['personnel_type'] ?? '')), 'Non-Teaching') === 0
-                ) {
+                $normPersonnelType = strtolower(trim((string) ($employeePersonnelType ?? '')));
+                $isNonTeaching = in_array($normPersonnelType, ['non-teaching', 'non teaching', 'nt'], true);
+                if ($natureOfServiceCredits === 'NATIONAL' && $isNonTeaching) {
                     $errors[] = 'Non-Teaching personnel cannot receive National service credits.';
                 }
 
@@ -633,6 +633,7 @@ try {
 
             'employee_id' => $employeeId,
             'database_employee_name' => $databaseEmployeeName,
+            'personnel_type' => $employeePersonnelType,
 
             'name_of_activity' => $nameOfActivity,
 
