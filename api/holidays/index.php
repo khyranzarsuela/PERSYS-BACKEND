@@ -15,6 +15,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/HolidayService.php';
+require_once dirname(__DIR__, 2) . '/mailer.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -170,12 +171,81 @@ try {
                 ]);
             }
 
+            // Reconcile overlapping Approved (refund deducted credits) & Pending leave requests
+            $reconciliation = [
+                'approved_adjusted_count' => 0,
+                'pending_adjusted_count'  => 0,
+                'total_credits_refunded'  => 0.0,
+                'emails_queued'           => 0,
+                'refunded_items'          => [],
+            ];
+            try {
+                $reconRes = $service->reconcileOverlappingLeavesForHoliday(
+                    $created['holiday_date'],
+                    $created['name']
+                );
+                $emailsQueued = 0;
+                foreach ($reconRes['refunded_items'] as $item) {
+                    if (!empty($item['deped_email']) && (float) ($item['refunded_amount'] ?? 0) > 0) {
+                        try {
+                            $queued = enqueue_holiday_credit_refund_email(
+                                (string) $item['deped_email'],
+                                (string) $item['employee_name'],
+                                (string) $item['request_number'],
+                                (string) $item['leave_type_name'],
+                                (string) $item['start_date'],
+                                (string) $item['end_date'],
+                                $created['holiday_date'],
+                                $created['name'],
+                                (float) $item['previous_deduction'],
+                                (float) $item['refunded_amount'],
+                                (float) $item['new_deduction'],
+                                isset($item['credit_pool']) ? (string) $item['credit_pool'] : null
+                            );
+                            if ($queued) {
+                                $emailsQueued++;
+                            }
+                        } catch (Throwable $mailErr) {
+                            error_log('PERSYS holiday refund email enqueue error: ' . $mailErr->getMessage());
+                        }
+                    }
+                }
+                $reconRes['emails_queued'] = $emailsQueued;
+                $reconciliation = $reconRes;
+            } catch (Throwable $reconErr) {
+                error_log('PERSYS holiday leave reconciliation error: ' . $reconErr->getMessage());
+            }
+
+            $msgParts = [
+                sprintf('Saved school/local holiday "%s" on %s.', $created['name'], $created['holiday_date'])
+            ];
+            $approvedAdj = (int) ($reconciliation['approved_adjusted_count'] ?? 0);
+            $pendingAdj  = (int) ($reconciliation['pending_adjusted_count'] ?? 0);
+            $refundTotal = (float) ($reconciliation['total_credits_refunded'] ?? 0);
+            $emailsSent  = (int) ($reconciliation['emails_queued'] ?? 0);
+
+            if ($approvedAdj > 0 && $refundTotal > 0) {
+                $msgParts[] = sprintf(
+                    'Adjusted %d overlapping approved leave(s) and refunded +%.2f service credit(s)%s.',
+                    $approvedAdj,
+                    $refundTotal,
+                    $emailsSent > 0 ? sprintf(' (%d email notification(s) queued)', $emailsSent) : ''
+                );
+            } elseif ($approvedAdj > 0) {
+                $msgParts[] = sprintf('Updated working days on %d overlapping approved leave(s).', $approvedAdj);
+            }
+
+            if ($pendingAdj > 0) {
+                $msgParts[] = sprintf('Recalculated working days on %d overlapping pending leave(s).', $pendingAdj);
+            }
+
             send_holidays_json(201, [
                 'success' => true,
-                'message' => sprintf('Saved school/local holiday "%s" on %s.', $created['name'], $created['holiday_date']),
+                'message' => implode(' ', $msgParts),
                 'data'    => [
-                    'holiday' => $created,
-                    'summary' => $service->getStatusSummary(),
+                    'holiday'        => $created,
+                    'reconciliation' => $reconciliation,
+                    'summary'        => $service->getStatusSummary(),
                 ]
             ]);
         }

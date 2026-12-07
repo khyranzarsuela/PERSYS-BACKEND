@@ -685,6 +685,101 @@ HTML;
 }
 
 /**
+ * Enqueue a Service Credit Refund email notification when a newly added holiday
+ * overlaps with an employee's already-approved leave request.
+ */
+function enqueue_holiday_credit_refund_email(
+    string $recipientEmail,
+    string $recipientName,
+    string $requestNumber,
+    string $leaveType,
+    string $startDate,
+    string $endDate,
+    string $holidayDate,
+    string $holidayName,
+    float $previousDeduction,
+    float $refundedAmount,
+    float $newDeduction,
+    ?string $creditPool = null
+): bool {
+    $recipientEmail = trim($recipientEmail);
+    if ($recipientEmail === '' || !filter_var($recipientEmail, FILTER_VALIDATE_EMAIL)) {
+        return false;
+    }
+
+    $greetingName = trim($recipientName) !== '' ? trim($recipientName) : 'Employee';
+    $poolLabel    = ($creditPool !== null && trim($creditPool) !== '') ? trim($creditPool) : 'Service Credits';
+
+    $fmtDate = static function (string $ymd): string {
+        $dt = DateTimeImmutable::createFromFormat('!Y-m-d', substr(trim($ymd), 0, 10));
+        return $dt ? $dt->format('F j, Y') : $ymd;
+    };
+
+    $startDisp   = $fmtDate($startDate);
+    $endDisp     = $fmtDate($endDate);
+    $datesRange  = $startDisp === $endDisp ? $startDisp : "{$startDisp} to {$endDisp}";
+    $holidayDisp = $fmtDate($holidayDate);
+
+    $prevFmt   = number_format($previousDeduction, 2);
+    $refundFmt = number_format($refundedAmount, 2);
+    $newFmt    = number_format($newDeduction, 2);
+
+    $subject = "Service Credit Refund – Holiday Overlap ({$requestNumber}) – PERSYS";
+
+    $bodyText =
+        "Hello {$greetingName},\n\n" .
+        "A holiday ({$holidayName} on {$holidayDisp}) was added to the PERSYS calendar that overlaps with your approved leave request ({$requestNumber}).\n" .
+        "Your deducted service credits have been automatically adjusted and refunded:\n\n" .
+        "Request Number: {$requestNumber}\n" .
+        "Leave Type: {$leaveType}\n" .
+        "Inclusive Dates: {$datesRange}\n" .
+        "Holiday Added: {$holidayName} ({$holidayDisp})\n" .
+        "Credit Pool: {$poolLabel}\n" .
+        "Previous Deduction: -{$prevFmt} credit(s)\n" .
+        "Refunded Credits: +{$refundFmt} credit(s)\n" .
+        "Updated Deduction: -{$newFmt} credit(s)\n\n" .
+        "You can log in to PERSYS to view your updated Service Credits balance and leave details.\n\n" .
+        "Thank you,\n" .
+        "PERSYS – Personnel Information Management System";
+
+    $safeName        = htmlspecialchars($greetingName, ENT_QUOTES, 'UTF-8');
+    $safeReqNo       = htmlspecialchars($requestNumber, ENT_QUOTES, 'UTF-8');
+    $safeType        = htmlspecialchars($leaveType, ENT_QUOTES, 'UTF-8');
+    $safeDates       = htmlspecialchars($datesRange, ENT_QUOTES, 'UTF-8');
+    $safeHolidayName = htmlspecialchars($holidayName, ENT_QUOTES, 'UTF-8');
+    $safeHolidayDate = htmlspecialchars($holidayDisp, ENT_QUOTES, 'UTF-8');
+    $safePool        = htmlspecialchars($poolLabel, ENT_QUOTES, 'UTF-8');
+
+    $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 18px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Service Credit Refunded</h2>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.6;">
+    <p style="margin-top: 0;">Hello <strong>{$safeName}</strong>,</p>
+    <p>A holiday (<strong>{$safeHolidayName}</strong> on <strong>{$safeHolidayDate}</strong>) was added to the PERSYS schedule and overlaps with your approved leave request <strong>{$safeReqNo}</strong>. Your service credit deduction has been automatically adjusted:</p>
+    <p>
+      <span style="display: inline-block; padding: 5px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; background: #DCFCE7; color: #166534;">
+        +{$refundFmt} {$safePool} Credit(s) Refunded
+      </span>
+    </p>
+    <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin: 14px 0;">
+      <tr><td style="padding: 6px 0; color: #6b7280; width: 170px;">Request Number:</td><td style="padding: 6px 0; font-weight: 700;">{$safeReqNo}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Leave Type:</td><td style="padding: 6px 0; font-weight: 700;">{$safeType}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Inclusive Dates:</td><td style="padding: 6px 0; font-weight: 700;">{$safeDates}</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Holiday Added:</td><td style="padding: 6px 0; font-weight: 700;">{$safeHolidayName} ({$safeHolidayDate})</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Previous Deduction:</td><td style="padding: 6px 0; font-weight: 700; color: #6b7280;">-{$prevFmt} credit(s)</td></tr>
+      <tr><td style="padding: 6px 0; color: #6b7280;">Updated Deduction:</td><td style="padding: 6px 0; font-weight: 700; color: #166534;">-{$newFmt} credit(s)</td></tr>
+    </table>
+    <p style="margin-bottom: 0; color: #6b7280; font-size: 13px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+    return enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText) !== null;
+}
+
+/**
  * Enqueue a Password / Account Reset email notification.
  */
 function enqueue_password_reset_email(

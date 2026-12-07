@@ -96,7 +96,7 @@ $isPrincipalApplicant =
 $isMaternityLeave = ($leaveTypeNorm === 'maternity leave');
 
 $templateFile = match (true) {
-    $isPrincipalApplicant && $isMaternityLeave => 'FORM6_SH_MATERNITY_LEAVE_REQUEST.pdf',
+    $isPrincipalApplicant && $isMaternityLeave => 'FORM6_SH_LEAVE_REQUEST.pdf',
     $isMaternityLeave                          => 'FORM6_MATERNITY_LEAVE_REQUEST.pdf',
     $isPrincipalApplicant                      => 'FORM6_SH_LEAVE_REQUEST.pdf',
     default                                    => 'FORM6_REGULAR_LEAVE_REQUEST.pdf',

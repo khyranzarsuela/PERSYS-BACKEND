@@ -510,6 +510,48 @@ final class HolidayService
     }
 
     /**
+     * Find the inclusive end date (YYYY-MM-DD) that yields `$workingDays` net working days
+     * starting from `$startDate`, skipping Saturdays, Sundays, and cached holidays.
+     */
+    public function findEndDateForWorkingDays(string $startDate, int $workingDays): string
+    {
+        $startYmd = self::normalizeDateYMD($startDate);
+        if ($startYmd === null) {
+            throw new InvalidArgumentException('Please provide a valid start date (YYYY-MM-DD).');
+        }
+        $target = max(1, $workingDays);
+
+        $tz      = new DateTimeZone('Asia/Manila');
+        $startDt = new DateTimeImmutable($startYmd . ' 00:00:00', $tz);
+        $lookaheadDays = max(45, $target * 4);
+        $lookaheadEnd  = $startDt->modify('+' . $lookaheadDays . ' days')->format('Y-m-d');
+
+        $holidaysInRange = $this->getHolidaysInRange($startYmd, $lookaheadEnd);
+        $holidaySet = [];
+        foreach ($holidaysInRange as $h) {
+            $holidaySet[$h['holiday_date']] = true;
+        }
+
+        $counted = 0;
+        $cursor  = $startDt;
+        $safety  = 0;
+        while ($safety < 366) {
+            $safety++;
+            $ymd = $cursor->format('Y-m-d');
+            $dow = (int) $cursor->format('N');
+            if ($dow < 6 && !isset($holidaySet[$ymd])) {
+                $counted++;
+                if ($counted >= $target) {
+                    return $ymd;
+                }
+            }
+            $cursor = $cursor->modify('+1 day');
+        }
+
+        return $cursor->format('Y-m-d');
+    }
+
+    /**
      * Build a clear, human-readable error message when `net_working_days === 0`.
      *
      * @param array<string, mixed> $calc
@@ -612,6 +654,237 @@ final class HolidayService
             'source'       => (string) $row['source'],
             'created_by'   => $row['created_by'] !== null ? (string) $row['created_by'] : null,
         ];
+    }
+
+    /**
+     * Retroactively reconcile overlapping Approved and Pending leave requests
+     * after a new holiday is added on `$holidayDate`.
+     *
+     * Rules:
+     *  - Only ever reduces `total_leave_days` / `DEDUCTED` credits (100% idempotent; never increases).
+     *  - Weekends are already excluded from working days, so weekend holidays produce 0 adjustments.
+     *  - Approved leaves: adjusts `leave_requests.total_leave_days` and updates the existing
+     *    `DEDUCTED` row in `service_credit_transactions` (or deletes it if reduced to 0.00,
+     *    keeping the leave `Approved` with 0.00 deducted).
+     *  - Pending leaves: recalculates `leave_requests.total_leave_days` so future approval deducts accurately.
+     *
+     * @return array{
+     *   holiday_date: string,
+     *   holiday_name: string,
+     *   approved_adjusted_count: int,
+     *   pending_adjusted_count: int,
+     *   total_credits_refunded: float,
+     *   refunded_items: array<int, array<string, mixed>>
+     * }
+     */
+    public function reconcileOverlappingLeavesForHoliday(string $holidayDate, string $holidayName): array
+    {
+        $ymd = self::normalizeDateYMD($holidayDate);
+        $result = [
+            'holiday_date'            => $ymd ?? $holidayDate,
+            'holiday_name'            => trim($holidayName),
+            'approved_adjusted_count' => 0,
+            'pending_adjusted_count'  => 0,
+            'total_credits_refunded'  => 0.0,
+            'refunded_items'          => [],
+        ];
+
+        if ($ymd === null) {
+            return $result;
+        }
+
+        // Weekends are already excluded from leave working-day calculations.
+        $dt = new DateTimeImmutable($ymd . ' 00:00:00', new DateTimeZone('Asia/Manila'));
+        if ((int) $dt->format('N') >= 6) {
+            return $result;
+        }
+
+        $startedTx = false;
+        if (!$this->pdo->inTransaction()) {
+            $this->pdo->beginTransaction();
+            $startedTx = true;
+        }
+
+        try {
+            $stmt = $this->pdo->prepare("
+                SELECT
+                    lr.leave_request_id,
+                    lr.request_number,
+                    lr.employee_id,
+                    lr.start_datetime,
+                    lr.end_datetime,
+                    lr.total_leave_days,
+                    lr.status,
+                    lr.credit_type_id,
+                    e.first_name,
+                    e.middle_name,
+                    e.last_name,
+                    e.deped_email,
+                    lt.leave_type_name,
+                    sct.credit_type_name
+                FROM leave_requests lr
+                INNER JOIN employees e ON e.employee_id = lr.employee_id
+                INNER JOIN leave_types lt ON lt.leave_type_id = lr.leave_type_id
+                LEFT JOIN service_credit_types sct ON sct.credit_type_id = lr.credit_type_id
+                WHERE lr.status IN ('Approved', 'Pending')
+                  AND lr.start_datetime IS NOT NULL
+                  AND lr.end_datetime IS NOT NULL
+                  AND DATE(lr.start_datetime) <= ?
+                  AND DATE(lr.end_datetime) >= ?
+                  AND lr.total_leave_days > 0
+                FOR UPDATE
+            ");
+            $stmt->execute([$ymd, $ymd]);
+            $overlapping = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+            $updateLeaveStmt = $this->pdo->prepare("
+                UPDATE leave_requests
+                SET total_leave_days = ?
+                WHERE leave_request_id = ?
+            ");
+            $lockEmpStmt = $this->pdo->prepare("
+                SELECT employee_id FROM employees WHERE employee_id = ? FOR UPDATE
+            ");
+            $fetchDeductedStmt = $this->pdo->prepare("
+                SELECT transaction_id, credit_amount
+                FROM service_credit_transactions
+                WHERE leave_request_id = ?
+                  AND transaction_type = 'DEDUCTED'
+                ORDER BY transaction_id ASC
+                FOR UPDATE
+            ");
+            $updateDeductedStmt = $this->pdo->prepare("
+                UPDATE service_credit_transactions
+                SET credit_amount = ?
+                WHERE transaction_id = ?
+            ");
+            $deleteDeductedByLeaveStmt = $this->pdo->prepare("
+                DELETE FROM service_credit_transactions
+                WHERE leave_request_id = ?
+                  AND transaction_type = 'DEDUCTED'
+            ");
+            $deleteDeductedByIdStmt = $this->pdo->prepare("
+                DELETE FROM service_credit_transactions
+                WHERE transaction_id = ?
+            ");
+
+            foreach ($overlapping as $lr) {
+                // Maternity Leave counts ALL calendar days (including holidays & weekends), so never reduce it
+                if (str_contains(strtolower(trim((string) ($lr['leave_type_name'] ?? ''))), 'maternity')) {
+                    continue;
+                }
+
+                $startYmd = self::normalizeDateYMD((string) ($lr['start_datetime'] ?? ''));
+                $endYmd   = self::normalizeDateYMD((string) ($lr['end_datetime'] ?? ''));
+                if ($startYmd === null || $endYmd === null) {
+                    continue;
+                }
+
+                $calc       = $this->calculateLeaveDays($startYmd, $endYmd);
+                $newNetDays = (float) ($calc['net_working_days'] ?? 0);
+                $oldDays    = (float) ($lr['total_leave_days'] ?? 0);
+
+                // Strictly reduce only — idempotent when re-saving or renaming a holiday
+                if ($newNetDays >= $oldDays - 0.0001) {
+                    continue;
+                }
+
+                $leaveId = (int) $lr['leave_request_id'];
+                $status  = (string) ($lr['status'] ?? '');
+
+                if ($status === 'Pending') {
+                    $updateLeaveStmt->execute([
+                        number_format($newNetDays, 2, '.', ''),
+                        $leaveId,
+                    ]);
+                    $result['pending_adjusted_count']++;
+                    continue;
+                }
+
+                if ($status === 'Approved') {
+                    $lockEmpStmt->execute([(int) $lr['employee_id']]);
+
+                    $updateLeaveStmt->execute([
+                        number_format($newNetDays, 2, '.', ''),
+                        $leaveId,
+                    ]);
+
+                    $fetchDeductedStmt->execute([$leaveId]);
+                    $deductRows = $fetchDeductedStmt->fetchAll(PDO::FETCH_ASSOC);
+
+                    $oldDeducted = 0.0;
+                    foreach ($deductRows as $dr) {
+                        $oldDeducted += (float) ($dr['credit_amount'] ?? 0);
+                    }
+
+                    $refundAmount = 0.0;
+                    $newDeducted  = 0.0;
+
+                    if ($oldDeducted > 0.0001) {
+                        $newDeducted  = min($oldDeducted, $newNetDays);
+                        $refundAmount = round($oldDeducted - $newDeducted, 2);
+
+                        if ($refundAmount > 0.0001) {
+                            if ($newDeducted <= 0.0001) {
+                                // Full refund: remove the DEDUCTED transaction row cleanly (0.00 deducted)
+                                $deleteDeductedByLeaveStmt->execute([$leaveId]);
+                                $newDeducted = 0.0;
+                            } else {
+                                // Partial refund: update the primary DEDUCTED row to the reduced amount
+                                $primaryTxId = (int) $deductRows[0]['transaction_id'];
+                                $updateDeductedStmt->execute([
+                                    number_format($newDeducted, 2, '.', ''),
+                                    $primaryTxId,
+                                ]);
+                                // Clean up any duplicate rows if ever present
+                                for ($i = 1; $i < count($deductRows); $i++) {
+                                    $deleteDeductedByIdStmt->execute([(int) $deductRows[$i]['transaction_id']]);
+                                }
+                            }
+
+                            $result['total_credits_refunded'] = round(
+                                $result['total_credits_refunded'] + $refundAmount,
+                                2
+                            );
+
+                            $empFullName = trim(implode(' ', array_filter([
+                                trim((string) ($lr['first_name'] ?? '')),
+                                trim((string) ($lr['middle_name'] ?? '')),
+                                trim((string) ($lr['last_name'] ?? '')),
+                            ])));
+
+                            $result['refunded_items'][] = [
+                                'leave_request_id'   => $leaveId,
+                                'request_number'     => (string) ($lr['request_number'] ?: ('#' . $leaveId)),
+                                'employee_id'        => (int) $lr['employee_id'],
+                                'employee_name'      => $empFullName,
+                                'deped_email'        => trim((string) ($lr['deped_email'] ?? '')),
+                                'leave_type_name'    => (string) ($lr['leave_type_name'] ?? 'Leave'),
+                                'start_date'         => $startYmd,
+                                'end_date'           => $endYmd,
+                                'credit_pool'        => $lr['credit_type_name'] !== null ? (string) $lr['credit_type_name'] : null,
+                                'previous_deduction' => round($oldDeducted, 2),
+                                'refunded_amount'    => $refundAmount,
+                                'new_deduction'      => round($newDeducted, 2),
+                            ];
+                        }
+                    }
+
+                    $result['approved_adjusted_count']++;
+                }
+            }
+
+            if ($startedTx) {
+                $this->pdo->commit();
+            }
+        } catch (Throwable $e) {
+            if ($startedTx && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+
+        return $result;
     }
 
     /**

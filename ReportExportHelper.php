@@ -314,6 +314,24 @@ final class ReportExportHelper
                 $finalDt = clone $cursor;
             }
 
+            // Maternity & Paternity Leave are compressed into a single date-range row (e.g. December 7, 2026 - March 21, 2027)
+            $isCompressedMaternity = str_contains($rawLeaveType, 'maternity') || $typeOfLeave === 'MATERNITY';
+            $isCompressedPaternity = str_contains($rawLeaveType, 'paternity') || $typeOfLeave === 'PATERNITY';
+            if ($isCompressedMaternity || $isCompressedPaternity) {
+                $startFmt = $cursor->format('F j, Y');
+                $endFmt   = $finalDt->format('F j, Y');
+                $rangeStr = $startFmt === $endFmt ? $startFmt : ($startFmt . ' - ' . $endFmt);
+
+                $sheet->setCellValueExplicit('A' . $rowNum, $empNumber, DataType::TYPE_STRING);
+                $sheet->setCellValue('B' . $rowNum, $empName);
+                $sheet->setCellValueExplicit('C' . $rowNum, $dateApplied, DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit('D' . $rowNum, $rangeStr, DataType::TYPE_STRING);
+                $sheet->setCellValue('E' . $rowNum, $isCompressedMaternity ? 'MATERNITY' : 'PATERNITY');
+                $rowNum++;
+                $dataRowCount++;
+                continue;
+            }
+
             $safety = 0;
             while ($cursor <= $finalDt && $safety < 366) {
                 $dayOfWeek = (int) $cursor->format('N'); // 1=Mon .. 6=Sat, 7=Sun

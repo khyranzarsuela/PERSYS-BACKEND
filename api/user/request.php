@@ -177,26 +177,133 @@ try {
             ]);
         }
 
-        $leaveTypeLow        = strtolower(trim((string) $leaveTypeName));
-        $isOptionalDateLeave = str_contains($leaveTypeLow, 'maternity') || str_contains($leaveTypeLow, 'paternity');
+        $leaveTypeLow     = strtolower(trim((string) $leaveTypeName));
+        $isMaternityLeave = str_contains($leaveTypeLow, 'maternity');
+        $isPaternityLeave = str_contains($leaveTypeLow, 'paternity');
 
         $startDatetimeVal = null;
         $endDatetimeVal   = null;
         $totalDays        = 0.0;
         $excludedHolidays = [];
 
-        if ($isOptionalDateLeave && $startDate === '' && $endDate === '') {
-            // Maternity / Paternity Leave submitted without fixed dates (TBD)
-            $startDatetimeVal = null;
-            $endDatetimeVal   = null;
-            $totalDays        = 0.0;
+        if ($isMaternityLeave) {
+            // Maternity Leave rule: Start Date is required; End Date auto-defaults to +104 days
+            // (105 inclusive calendar days) and may be edited up to a maximum of 105 calendar days.
+            // Counts ALL calendar days (working days, weekends, and holidays).
+            if ($startDate === '') {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => 'Start date is required for Maternity Leave.'
+                ]);
+            }
+
+            $startYmd = HolidayService::normalizeDateYMD($startDate);
+            if ($startYmd === null) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => 'Please provide a valid Start Date (YYYY-MM-DD).'
+                ]);
+            }
+
+            $tz      = new DateTimeZone('Asia/Manila');
+            $startDt = new DateTimeImmutable($startYmd . ' 00:00:00', $tz);
+
+            if ($endDate === '') {
+                $endDt  = $startDt->modify('+104 days');
+                $endYmd = $endDt->format('Y-m-d');
+            } else {
+                $endYmd = HolidayService::normalizeDateYMD($endDate);
+                if ($endYmd === null) {
+                    send_request_json(422, [
+                        'success' => false,
+                        'message' => 'Please provide a valid End Date (YYYY-MM-DD).'
+                    ]);
+                }
+                if ($endYmd < $startYmd) {
+                    send_request_json(422, [
+                        'success' => false,
+                        'message' => 'End date cannot be earlier than start date.'
+                    ]);
+                }
+                $endDt = new DateTimeImmutable($endYmd . ' 00:00:00', $tz);
+            }
+
+            $calendarDays = (int) $startDt->diff($endDt)->days + 1;
+            if ($calendarDays > 105) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => sprintf(
+                        'Maternity Leave cannot exceed 105 calendar days. You selected %d calendar days.',
+                        $calendarDays
+                    )
+                ]);
+            }
+
+            $startDatetimeVal = $startYmd . ' 08:00:00';
+            $endDatetimeVal   = $endYmd . ' 17:00:00';
+            $totalDays        = (float) $calendarDays;
+            $excludedHolidays = [];
+        } elseif ($isPaternityLeave) {
+            // Paternity Leave rule: Start Date is required; End Date auto-defaults to 7 working days
+            // (excluding weekends & holidays) and remains editable up to a maximum of 7 working days.
+            if ($startDate === '') {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => 'Start date is required for Paternity Leave.'
+                ]);
+            }
+
+            $startYmd = HolidayService::normalizeDateYMD($startDate);
+            if ($startYmd === null) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => 'Please provide a valid Start Date (YYYY-MM-DD).'
+                ]);
+            }
+
+            $holidayService = new HolidayService($pdo);
+            $effectiveEnd = $endDate !== ''
+                ? $endDate
+                : $holidayService->findEndDateForWorkingDays($startYmd, 7);
+
+            try {
+                $leaveCalc = $holidayService->calculateLeaveDays($startYmd, $effectiveEnd);
+            } catch (InvalidArgumentException $e) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => $e->getMessage()
+                ]);
+            }
+
+            $netWorkingDays = (int) $leaveCalc['net_working_days'];
+            if ($netWorkingDays <= 0) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => HolidayService::buildZeroWorkingDaysMessage($leaveCalc),
+                    'data'    => $leaveCalc
+                ]);
+            }
+
+            if ($netWorkingDays > 7) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => sprintf(
+                        'Paternity Leave cannot exceed 7 working days (weekends and holidays excluded). You selected %d working day(s).',
+                        $netWorkingDays
+                    ),
+                    'data'    => $leaveCalc
+                ]);
+            }
+
+            $startDatetimeVal = $leaveCalc['start_date'] . ' 08:00:00';
+            $endDatetimeVal   = $leaveCalc['end_date']   . ' 17:00:00';
+            $totalDays        = (float) $netWorkingDays;
+            $excludedHolidays = $leaveCalc['excluded_holidays'];
         } else {
             if ($startDate === '' || $endDate === '') {
                 send_request_json(422, [
                     'success' => false,
-                    'message' => $isOptionalDateLeave
-                        ? 'Please provide both Start Date and End Date, or leave both blank.'
-                        : 'Leave type, start date, and end date are required.'
+                    'message' => 'Leave type, start date, and end date are required.'
                 ]);
             }
 
