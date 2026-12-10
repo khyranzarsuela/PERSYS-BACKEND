@@ -93,6 +93,24 @@ try {
         $accounts[] = $employee;
     }
 
+    // Default Accounts ordering: newly added employees with No Account first (newest employee_id first),
+    // followed by employees who already have accounts (newest first).
+    usort($accounts, static function (array $a, array $b): int {
+        $noAccA = empty($a['account_id']) ? 0 : 1;
+        $noAccB = empty($b['account_id']) ? 0 : 1;
+        if ($noAccA !== $noAccB) {
+            return $noAccA <=> $noAccB;
+        }
+
+        $idA = (int) ($a['employee_id'] ?? 0);
+        $idB = (int) ($b['employee_id'] ?? 0);
+        if ($idB !== $idA) {
+            return $idB <=> $idA;
+        }
+
+        return strcasecmp((string) ($a['last_name'] ?? ''), (string) ($b['last_name'] ?? ''));
+    });
+
     send_employees_json(200, [
         'success' => true,
         'data' => [
