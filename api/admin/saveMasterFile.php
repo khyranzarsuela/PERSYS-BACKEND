@@ -20,6 +20,24 @@ function cleanValue($value): string
     return trim((string) $value);
 }
 
+function normalizePersonnelType(string $value): ?string
+{
+    $cleaned = strtolower(trim($value));
+    if ($cleaned === '') {
+        return null;
+    }
+
+    $normalized = preg_replace('/[\s_-]+/', '-', $cleaned);
+    if ($normalized === 'teaching') {
+        return 'Teaching';
+    }
+    if ($normalized === 'non-teaching' || $normalized === 'nonteaching') {
+        return 'Non-Teaching';
+    }
+
+    return null;
+}
+
 function isValidDate(?string $date): bool
 {
     if ($date === null || $date === '') {
@@ -244,20 +262,20 @@ foreach ($data['rows'] as $index => $row) {
 
     if (
         $salaryGrade !== '' &&
-        filter_var($salaryGrade, FILTER_VALIDATE_INT) === false
+        (filter_var($salaryGrade, FILTER_VALIDATE_INT) === false || (int) $salaryGrade < 1)
     ) {
 
         $errors[] =
-            'Salary grade must be a whole number.';
+            'Salary grade must be a positive whole number (1 or higher).';
     }
 
     if (
         $stepIncrement !== '' &&
-        filter_var($stepIncrement, FILTER_VALIDATE_INT) === false
+        (filter_var($stepIncrement, FILTER_VALIDATE_INT) === false || (int) $stepIncrement < 1)
     ) {
 
         $errors[] =
-            'Step increment must be a whole number.';
+            'Step increment must be a positive whole number (1 or higher).';
     }
 
 
@@ -307,15 +325,14 @@ foreach ($data['rows'] as $index => $row) {
 
     /*
     |--------------------------------------------------------------------------
-    | Personnel type validation
+    | Personnel type validation (case-insensitive)
     |--------------------------------------------------------------------------
     */
 
-    if (
-        $personnelType !== 'Teaching' &&
-        $personnelType !== 'Non-Teaching'
-    ) {
-
+    $normalizedPersonnelType = normalizePersonnelType($personnelType);
+    if ($normalizedPersonnelType !== null) {
+        $personnelType = $normalizedPersonnelType;
+    } else {
         $errors[] =
             'Personnel type must be Teaching or Non-Teaching.';
     }
