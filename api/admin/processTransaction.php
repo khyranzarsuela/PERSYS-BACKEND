@@ -327,26 +327,38 @@ try {
         throw new RuntimeException('The request has an invalid number of leave days.');
     }
 
-    // Standard leave types require a valid service credit pool (1=Local, 2=National, 3=Wellness)
+    // Standard leave types require a valid service credit pool from `service_credit_types`
     $creditTypeId = $rawCreditTypeId;
-    if (!in_array($creditTypeId, [1, 2, 3], true)) {
+    if (!$creditTypeId || $creditTypeId < 1) {
         $pdo->rollBack();
         send_process_json(400, [
             'success' => false,
-            'message' => 'Select Local (1), National (2), or Wellness (3) Service Credits.'
+            'message' => 'Please select a valid Service Credit Type.'
         ]);
     }
+
+    $ctStmt = $pdo->prepare("SELECT credit_type_id, credit_type_name FROM service_credit_types WHERE credit_type_id = ? LIMIT 1");
+    $ctStmt->execute([$creditTypeId]);
+    $creditTypeRow = $ctStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$creditTypeRow) {
+        $pdo->rollBack();
+        send_process_json(422, [
+            'success' => false,
+            'message' => 'The selected Service Credit Type does not exist in Reference Data.'
+        ]);
+    }
+    $resolvedCreditTypeName = trim((string) ($creditTypeRow['credit_type_name'] ?? 'Service Credit'));
 
     // Rule: Non-Teaching personnel have no National service credits (always 0, no deduction allowed)
     $empPersonnelType = trim((string) ($request['personnel_type'] ?? ''));
     if (
         (strcasecmp($empPersonnelType, 'Non-Teaching') === 0 || strcasecmp($empPersonnelType, 'Non Teaching') === 0) &&
-        (int) $creditTypeId === 2
+        ((int) $creditTypeId === 2 || strcasecmp($resolvedCreditTypeName, 'National') === 0)
     ) {
         $pdo->rollBack();
         send_process_json(422, [
             'success' => false,
-            'message' => 'Non-Teaching personnel do not have National service credits. Please deduct from Local or Wellness.'
+            'message' => 'Non-Teaching personnel do not have National service credits. Please select another credit pool.'
         ]);
     }
 
@@ -413,26 +425,25 @@ try {
     ");
     $cleanupStmt->execute([$requestId]);
 
-    // Record exactly one DEDUCTED transaction.
+    // Record exactly one DEDUCTED transaction (activity_id is NULL for leave deductions).
     $stmt = $pdo->prepare("
         INSERT INTO service_credit_transactions (
             employee_id,
             credit_type_id,
             upload_batch_id,
             leave_request_id,
-            activity_name,
+            activity_id,
             activity_start_date,
             activity_end_date,
             credit_amount,
             transaction_type,
             created_by
-        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'DEDUCTED', ?)
+        ) VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, 'DEDUCTED', ?)
     ");
     $stmt->execute([
         $request['employee_id'],
         $creditTypeId,
         $requestId,
-        'Leave deduction - ' . $request['request_number'],
         date('Y-m-d', strtotime($request['start_datetime'])),
         date('Y-m-d', strtotime($request['end_datetime'])),
         number_format($leaveDays, 2, '.', ''),

@@ -548,12 +548,13 @@ final class GoogleCalendarService
                 e.first_name,
                 e.middle_name,
                 e.last_name,
-                e.position,
+                p.position_name AS position,
                 e.personnel_type,
                 d.department_name,
                 lt.leave_type_name
             FROM leave_requests lr
             INNER JOIN employees e   ON e.employee_id = lr.employee_id
+            LEFT JOIN positions p    ON p.position_id = e.position_id
             LEFT JOIN departments d  ON d.department_id = e.department_id
             INNER JOIN leave_types lt ON lt.leave_type_id = lr.leave_type_id
             WHERE lr.status = 'Approved'
@@ -1540,11 +1541,12 @@ final class GoogleCalendarService
                 e.first_name,
                 e.middle_name,
                 e.last_name,
-                e.position,
+                p.position_name AS position,
                 e.personnel_type,
                 lt.leave_type_name
             FROM leave_requests lr
             INNER JOIN employees e    ON e.employee_id = lr.employee_id
+            LEFT JOIN positions p     ON p.position_id = e.position_id
             INNER JOIN leave_types lt ON lt.leave_type_id = lr.leave_type_id
             WHERE lr.status = 'Approved'
               AND DATE(lr.start_datetime) <= ?
@@ -1756,11 +1758,12 @@ final class GoogleCalendarService
                 e.first_name,
                 e.middle_name,
                 e.last_name,
-                e.position,
+                p.position_name AS position,
                 e.personnel_type,
                 lt.leave_type_name
             FROM leave_requests lr
             INNER JOIN employees e    ON e.employee_id = lr.employee_id
+            LEFT JOIN positions p     ON p.position_id = e.position_id
             INNER JOIN leave_types lt ON lt.leave_type_id = lr.leave_type_id
             WHERE lr.leave_request_id = ?
             LIMIT 1

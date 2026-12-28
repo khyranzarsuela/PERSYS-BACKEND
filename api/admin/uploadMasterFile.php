@@ -107,7 +107,7 @@ $highestRow = $worksheet->getHighestRow();
 |--------------------------------------------------------------------------
 */
 
-$expectedHeaders = [
+$expectedHeadersBase = [
     'EMPLOYEE NUMBER',
     'LAST NAME',
     'FIRST NAME',
@@ -122,31 +122,22 @@ $expectedHeaders = [
     'PERSONNEL TYPE'
 ];
 
-
-/*
-|--------------------------------------------------------------------------
-| Read and check headers
-|--------------------------------------------------------------------------
-*/
+$expectedHeadersWithSex = array_merge($expectedHeadersBase, ['SEX']);
 
 $headers = [];
-
-for ($column = 1; $column <= count($expectedHeaders); $column++) {
-
-    $value = $worksheet
-        ->getCell([$column, 1])
-        ->getFormattedValue();
-
+for ($column = 1; $column <= count($expectedHeadersWithSex); $column++) {
+    $value = $worksheet->getCell([$column, 1])->getFormattedValue();
     $headers[] = strtoupper(trim((string) $value));
 }
 
+$hasSexColumn = ($headers === $expectedHeadersWithSex);
+$headersBaseSlice = array_slice($headers, 0, count($expectedHeadersBase));
 
-if ($headers !== $expectedHeaders) {
-
+if (!$hasSexColumn && $headersBaseSlice !== $expectedHeadersBase) {
     respond([
         'success' => false,
         'message' => 'The Excel headers do not match the required Employee Master File format.',
-        'expected_headers' => $expectedHeaders,
+        'expected_headers' => $expectedHeadersWithSex,
         'received_headers' => $headers
     ], 400);
 }
@@ -336,6 +327,10 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
             $worksheet->getCell([12, $rowNumber])->getFormattedValue()
         );
 
+        $sexRaw = $hasSexColumn
+            ? cleanValue($worksheet->getCell([13, $rowNumber])->getFormattedValue())
+            : '';
+
     /*
      * Skip completely empty rows.
      */
@@ -392,24 +387,83 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
      * Required fields.
      */
 
+    // Load positions lookup once for Excel preview validation
+    static $previewPositionsMap = null;
+    if ($previewPositionsMap === null) {
+        $previewPositionsMap = [];
+        $pRows = $pdo->query('SELECT position_id, position_name, plantilla_code FROM positions')->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($pRows as $pr) {
+            $previewPositionsMap[strtolower(trim((string) $pr['position_name']))] = [
+                'position_id'    => (int) $pr['position_id'],
+                'position_name'  => trim((string) $pr['position_name']),
+                'plantilla_code' => strtoupper(trim((string) ($pr['plantilla_code'] ?? ''))),
+            ];
+        }
+    }
+
     if ($employeeNumber === '') {
         $errors[] = 'Employee number is required.';
+    } else {
+        $empNumCheck = persys_validate_employee_number($employeeNumber);
+        if (!$empNumCheck['ok']) {
+            $errors[] = $empNumCheck['error'];
+        } else {
+            $employeeNumber = $empNumCheck['value'];
+        }
     }
 
     if ($lastName === '') {
         $errors[] = 'Last name is required.';
+    } else {
+        $lastName = persys_normalize_employee_name($lastName);
     }
 
     if ($firstName === '') {
         $errors[] = 'First name is required.';
+    } else {
+        $firstName = persys_normalize_employee_name($firstName);
+    }
+
+    if ($middleName !== '') {
+        $middleName = persys_normalize_employee_name($middleName);
+    }
+
+    $sexValue = '';
+    if ($sexRaw === '') {
+        $errors[] = 'Sex is required (Male or Female).';
+    } else {
+        $sexCheck = persys_validate_sex($sexRaw);
+        if (!$sexCheck['ok']) {
+            $errors[] = $sexCheck['error'];
+        } else {
+            $sexValue = $sexCheck['value'];
+        }
+    }
+
+    $matchedPos = null;
+    if ($position === '') {
+        $errors[] = 'Position is required.';
+    } else {
+        $posKey = strtolower(preg_replace('/\s+/', ' ', $position));
+        if (isset($previewPositionsMap[$posKey])) {
+            $matchedPos = $previewPositionsMap[$posKey];
+            $position   = $matchedPos['position_name'];
+        } else {
+            $errors[] = sprintf('Position "%s" is not in the Positions table.', $position);
+        }
     }
 
     if ($plantillaItemNumber === '') {
         $errors[] = 'Plantilla item number is required.';
-    }
-
-    if ($position === '') {
-        $errors[] = 'Position is required.';
+    } elseif ($matchedPos !== null) {
+        $plantillaCheck = persys_validate_plantilla_number($plantillaItemNumber, $matchedPos['plantilla_code']);
+        if (!$plantillaCheck['ok']) {
+            $errors[] = $plantillaCheck['error'];
+        } else {
+            $plantillaItemNumber = $plantillaCheck['value'];
+        }
+    } else {
+        $plantillaItemNumber = strtoupper($plantillaItemNumber);
     }
 
     if ($salaryGrade === '') {
@@ -461,11 +515,11 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
      * Email validation.
      */
 
-    if (
-        $depedEmail !== '' &&
-        !filter_var($depedEmail, FILTER_VALIDATE_EMAIL)
-    ) {
-        $errors[] = 'Invalid DepEd email address.';
+    if ($depedEmail !== '') {
+        $depedEmail = persys_normalize_email($depedEmail);
+        if (!filter_var($depedEmail, FILTER_VALIDATE_EMAIL)) {
+            $errors[] = 'Invalid DepEd email address.';
+        }
     }
 
 
@@ -602,7 +656,9 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
         'last_name' => $lastName,
         'first_name' => $firstName,
         'middle_name' => $middleName,
+        'sex' => $sexValue,
         'plantilla_item_number' => $plantillaItemNumber,
+        'position_id' => $matchedPos ? $matchedPos['position_id'] : null,
         'position' => $position,
         'salary_grade' => $salaryGrade,
         'step_increment' => $stepIncrement,

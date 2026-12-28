@@ -481,8 +481,32 @@ try {
             $errors[] = 'Employee name is required.';
         }
 
+        /*
+         * Activity validation against active `activities` table.
+         */
+        static $activeActivitiesMap = null;
+        if ($activeActivitiesMap === null) {
+            $activeActivitiesMap = [];
+            $actRows = $pdo->query("SELECT activity_id, activity_name FROM activities WHERE is_active = 1")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($actRows as $ar) {
+                $activeActivitiesMap[strtoupper(trim((string) $ar['activity_name']))] = [
+                    'activity_id'   => (int) $ar['activity_id'],
+                    'activity_name' => trim((string) $ar['activity_name']),
+                ];
+            }
+        }
+
+        $matchedActivityId = null;
         if ($nameOfActivity === '') {
             $errors[] = 'Name of activity is required.';
+        } else {
+            $actKey = strtoupper(trim($nameOfActivity));
+            if (isset($activeActivitiesMap[$actKey])) {
+                $matchedActivityId = $activeActivitiesMap[$actKey]['activity_id'];
+                $nameOfActivity    = $activeActivitiesMap[$actKey]['activity_name'];
+            } else {
+                $errors[] = sprintf('Activity "%s" is not in the active Activities list.', $nameOfActivity);
+            }
         }
 
         if ($activityStartDate === null) {
@@ -567,29 +591,10 @@ try {
         $creditTypeId = null;
 
         if ($natureOfServiceCredits !== '') {
+            $creditTypeKey = strtolower($natureOfServiceCredits);
 
-            if (
-                $natureOfServiceCredits !== 'LOCAL' &&
-                $natureOfServiceCredits !== 'NATIONAL' &&
-                $natureOfServiceCredits !== 'WELLNESS'
-            ) {
-
-                $errors[] = 'Nature of service credit must be LOCAL, NATIONAL, or WELLNESS.';
-
-            } else {
-
-                $creditTypeKey = strtolower($natureOfServiceCredits);
-
-                if (isset($creditTypes[$creditTypeKey])) {
-
-                    $creditTypeId = (int) $creditTypes[$creditTypeKey]['credit_type_id'];
-
-                } elseif ($natureOfServiceCredits === 'WELLNESS') {
-                    $creditTypeId = 3;
-                } else {
-
-                    $errors[] = 'The service credit type does not exist in the system.';
-                }
+            if (isset($creditTypes[$creditTypeKey])) {
+                $creditTypeId = (int) $creditTypes[$creditTypeKey]['credit_type_id'];
 
                 // Rule 1: Non-Teaching personnel cannot receive NATIONAL service credits (National is always 0)
                 $normPersonnelType = strtolower(trim((string) ($employeePersonnelType ?? '')));
@@ -606,6 +611,11 @@ try {
                 ) {
                     $errors[] = 'Wellness service credits cannot exceed 5.00 credits per year.';
                 }
+            } else {
+                $errors[] = sprintf(
+                    'Nature of service credit "%s" is not in the Service Credit Types table.',
+                    $natureOfServiceCredits
+                );
             }
         }
 

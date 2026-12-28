@@ -66,10 +66,10 @@ try {
         ]);
     }
 
-    if (strlen($newPassword) < 8) {
+    if (strlen($newPassword) < PERSYS_MIN_PASSWORD_LENGTH) {
         send_change_pw_json(422, [
             'success' => false,
-            'message' => 'New password must be at least 8 characters long.'
+            'message' => 'New password must be at least ' . PERSYS_MIN_PASSWORD_LENGTH . ' characters long.'
         ]);
     }
 
@@ -81,6 +81,7 @@ try {
     }
 
     $pdo = db();
+    ensure_temp_password_column($pdo);
     $stmt = $pdo->prepare("
         SELECT account_id, password_hash
         FROM accounts
@@ -116,11 +117,12 @@ try {
         ]);
     }
 
-    // 3. Update MySQL via password_hash()
+    // 3. Update MySQL via password_hash() and clear any temporary password expiry
     $newHash = password_hash($newPassword, PASSWORD_DEFAULT);
     $updStmt = $pdo->prepare("
         UPDATE accounts
-        SET password_hash = ?
+        SET password_hash = ?,
+            temp_password_expires_at = NULL
         WHERE account_id = ?
     ");
     $updStmt->execute([$newHash, $accountId]);

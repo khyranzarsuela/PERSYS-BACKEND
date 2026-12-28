@@ -82,13 +82,16 @@ try {
         SELECT
             t.transaction_id,
             t.credit_type_id,
-            t.activity_name,
+            t.activity_id,
+            COALESCE(act.activity_name, '') AS activity_name,
             t.activity_start_date,
             t.activity_end_date,
             t.credit_amount,
             t.created_at,
             sct.credit_type_name
         FROM service_credit_transactions t
+        LEFT JOIN activities act
+            ON act.activity_id = t.activity_id
         LEFT JOIN service_credit_types sct
             ON sct.credit_type_id = t.credit_type_id
         WHERE t.employee_id = ?
@@ -158,7 +161,14 @@ try {
             t.transaction_id,
             t.credit_type_id,
             t.leave_request_id,
-            t.activity_name,
+            COALESCE(
+                act.activity_name,
+                CASE
+                    WHEN lr.request_number IS NOT NULL
+                    THEN CONCAT('Leave deduction - ', lr.request_number)
+                    ELSE 'Leave deduction'
+                END
+            ) AS activity_name,
             t.activity_start_date,
             t.activity_end_date,
             t.credit_amount,
@@ -170,6 +180,8 @@ try {
             lr.end_datetime,
             lt.leave_type_name
         FROM service_credit_transactions t
+        LEFT JOIN activities act
+            ON act.activity_id = t.activity_id
         LEFT JOIN service_credit_types sct
             ON sct.credit_type_id = t.credit_type_id
         LEFT JOIN leave_requests lr

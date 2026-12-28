@@ -50,7 +50,8 @@ try {
     if (
         !ctype_digit($employeeId) ||
         (int) $employeeId <= 0 ||
-        !in_array($roleId, ['1', '2', '3'], true)
+        !ctype_digit($roleId) ||
+        (int) $roleId <= 0
     ) {
         accountResponse(422, false, 'Invalid employee or account role.');
     }
@@ -59,16 +60,25 @@ try {
         accountResponse(422, false, 'Username is too long.');
     }
 
-    if (strlen($password) < 6) {
+    if (strlen($password) < PERSYS_MIN_PASSWORD_LENGTH) {
         accountResponse(
             422,
             false,
-            'The temporary password must contain at least 6 characters.'
+            'The temporary password must contain at least ' . PERSYS_MIN_PASSWORD_LENGTH . ' characters.'
         );
     }
 
     $pdo = db();
     ensure_account_media_columns($pdo);
+    ensure_temp_password_column($pdo);
+
+    // Validate that the chosen role exists in the `roles` table.
+    $roleStmt = $pdo->prepare('SELECT role_id, role_name FROM roles WHERE role_id = :role_id LIMIT 1');
+    $roleStmt->execute([':role_id' => (int) $roleId]);
+    $roleRow = $roleStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$roleRow) {
+        accountResponse(422, false, 'The selected role does not exist in the Roles table.');
+    }
 
     // Verify that the employee exists.
     $stmt = $pdo->prepare(
@@ -88,14 +98,12 @@ try {
         accountResponse(404, false, 'Employee record was not found.');
     }
 
-    // Enforce personnel-type and role compatibility.
-    $allowedRoles = $employee['personnel_type'] === 'Teaching'
-        ? ['1', '2']
-        : ($employee['personnel_type'] === 'Non-Teaching'
-            ? ['1', '3']
-            : []);
-
-    if (!in_array($roleId, $allowedRoles, true)) {
+    // Enforce personnel-type compatibility for core Teaching/Non-Teaching roles (2 and 3).
+    $roleIdInt = (int) $roleId;
+    if (
+        ($roleIdInt === USER_TEACHING_ROLE_ID && $employee['personnel_type'] !== 'Teaching') ||
+        ($roleIdInt === USER_NONTEACHING_ROLE_ID && $employee['personnel_type'] !== 'Non-Teaching')
+    ) {
         accountResponse(
             422,
             false,
@@ -145,11 +153,12 @@ try {
 
     $passwordHash = password_hash($password, PASSWORD_DEFAULT);
 
+    $tempDays = (int) PERSYS_TEMP_PASSWORD_DAYS;
     $stmt = $pdo->prepare(
-        'INSERT INTO accounts
-            (employee_id, role_id, username, password_hash)
+        "INSERT INTO accounts
+            (employee_id, role_id, username, password_hash, temp_password_expires_at)
          VALUES
-            (:employee_id, :role_id, :username, :password_hash)'
+            (:employee_id, :role_id, :username, :password_hash, DATE_ADD(NOW(), INTERVAL {$tempDays} DAY))"
     );
 
     $stmt->execute([

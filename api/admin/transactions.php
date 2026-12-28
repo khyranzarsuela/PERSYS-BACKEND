@@ -115,7 +115,7 @@ try {
             e.first_name,
             e.middle_name,
             e.last_name,
-            e.position,
+            p.position_name AS position,
             e.personnel_type,
 
             lt.leave_type_name,
@@ -124,6 +124,8 @@ try {
         FROM leave_requests lr
         INNER JOIN employees e
             ON e.employee_id = lr.employee_id
+        LEFT JOIN positions p
+            ON p.position_id = e.position_id
         INNER JOIN leave_types lt
             ON lt.leave_type_id = lr.leave_type_id
         LEFT JOIN service_credit_types sct
@@ -142,6 +144,49 @@ try {
 
     $requests = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+    // Fetch all available service credit types dynamically for the Deduct From dropdown
+    $creditTypes = $pdo->query("
+        SELECT credit_type_id, credit_type_name
+        FROM service_credit_types
+        ORDER BY credit_type_id ASC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    // Build per-employee dynamic balance map across all service_credit_types
+    $balRows = $pdo->query("
+        SELECT
+            employee_id,
+            credit_type_id,
+            COALESCE(SUM(
+                CASE
+                    WHEN transaction_type = 'EARNED'   THEN  credit_amount
+                    WHEN transaction_type = 'DEDUCTED' THEN -credit_amount
+                    ELSE 0
+                END
+            ), 0) AS balance
+        FROM service_credit_transactions
+        GROUP BY employee_id, credit_type_id
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    $balByEmp = [];
+    foreach ($balRows as $br) {
+        $eid = (int) $br['employee_id'];
+        $cid = (int) $br['credit_type_id'];
+        $balByEmp[$eid][(string) $cid] = (float) $br['balance'];
+    }
+
+    foreach ($requests as &$reqRow) {
+        $eid = (int) ($reqRow['employee_id'] ?? 0);
+        $isNt = in_array(strtolower(trim((string) ($reqRow['personnel_type'] ?? ''))), ['non-teaching', 'non teaching'], true);
+        $empMap = [];
+        foreach ($creditTypes as $ct) {
+            $cidStr = (string) ((int) $ct['credit_type_id']);
+            $isNat = ((int) $ct['credit_type_id'] === 2 || strcasecmp(trim((string) $ct['credit_type_name']), 'National') === 0);
+            $empMap[$cidStr] = ($isNt && $isNat) ? 0.0 : ($balByEmp[$eid][$cidStr] ?? 0.0);
+        }
+        $reqRow['credit_balances'] = $empMap;
+    }
+    unset($reqRow);
+
     send_tx_json(200, [
         'success' => true,
         'data'    => [
@@ -149,6 +194,7 @@ try {
                 'username'  => $_SESSION['username'],
                 'role_name' => display_role_name(),
             ],
+            'service_credit_types' => $creditTypes,
             'requests' => $requests,
         ]
     ]);

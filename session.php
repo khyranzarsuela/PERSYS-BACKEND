@@ -8,6 +8,22 @@ define('ADMIN_ROLE_ID', 1);
 define('USER_TEACHING_ROLE_ID', 2);
 define('USER_NONTEACHING_ROLE_ID', 3);
 
+// ============================================================
+// AUTH & PASSWORD CONFIGURATION (Easy to update in one place)
+// ============================================================
+if (!defined('PERSYS_MIN_PASSWORD_LENGTH')) {
+    define('PERSYS_MIN_PASSWORD_LENGTH', 6);
+}
+if (!defined('PERSYS_REMEMBER_LOGIN_COOKIE')) {
+    define('PERSYS_REMEMBER_LOGIN_COOKIE', 'persys_saved_login');
+}
+if (!defined('PERSYS_REMEMBER_LOGIN_DAYS')) {
+    define('PERSYS_REMEMBER_LOGIN_DAYS', 30);
+}
+if (!defined('PERSYS_TEMP_PASSWORD_DAYS')) {
+    define('PERSYS_TEMP_PASSWORD_DAYS', 7);
+}
+
 /*
  * session.php — everything about the login SESSION lives here.
  *
@@ -89,12 +105,14 @@ function validate_account_session(): bool
             a.role_id,
             a.username,
             a.is_active,
-            e.position,
+            p.position_name AS position,
             e.personnel_type,
             r.role_name
         FROM accounts a
         INNER JOIN employees e
             ON e.employee_id = a.employee_id
+        LEFT JOIN positions p
+            ON p.position_id = e.position_id
         INNER JOIN roles r
             ON r.role_id = a.role_id
         WHERE a.account_id = ?
@@ -238,7 +256,13 @@ function current_employee_position(): string
     }
 
     try {
-        $stmt = db()->prepare('SELECT position FROM employees WHERE employee_id = ? LIMIT 1');
+        $stmt = db()->prepare('
+            SELECT p.position_name
+            FROM employees e
+            LEFT JOIN positions p ON p.position_id = e.position_id
+            WHERE e.employee_id = ?
+            LIMIT 1
+        ');
         $stmt->execute([$empId]);
         $pos = trim((string) ($stmt->fetchColumn() ?: ''));
         $_SESSION['position'] = $pos;
@@ -635,3 +659,234 @@ function logout_session(): void
     // 3. Destroy the session on the server.
     session_destroy();
 }
+
+/**
+ * Save or clear the "Remember me" login identifier cookie.
+ * Controlled by PERSYS_REMEMBER_LOGIN_COOKIE and PERSYS_REMEMBER_LOGIN_DAYS.
+ */
+function apply_remember_login_cookie(bool $remember, string $loginValue): void
+{
+    $isSecure = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
+    $trimmed  = trim($loginValue);
+
+    if ($remember && $trimmed !== '') {
+        $expires = time() + (60 * 60 * 24 * PERSYS_REMEMBER_LOGIN_DAYS);
+        setcookie(PERSYS_REMEMBER_LOGIN_COOKIE, $trimmed, [
+            'expires'  => $expires,
+            'path'     => '/',
+            'secure'   => $isSecure,
+            'httponly' => false, // Readable by index.html login form JS
+            'samesite' => 'Lax',
+        ]);
+    } else {
+        setcookie(PERSYS_REMEMBER_LOGIN_COOKIE, '', [
+            'expires'  => time() - 3600,
+            'path'     => '/',
+            'secure'   => $isSecure,
+            'httponly' => false,
+            'samesite' => 'Lax',
+        ]);
+    }
+}
+
+/**
+ * Idempotently ensure `accounts.temp_password_expires_at` exists.
+ * Existing accounts remain NULL (never expire).
+ */
+function ensure_temp_password_column(PDO $pdo): void
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+
+    try {
+        $stmt = $pdo->query("
+            SELECT COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'accounts'
+              AND COLUMN_NAME = 'temp_password_expires_at'
+            LIMIT 1
+        ");
+        if (!$stmt || !$stmt->fetchColumn()) {
+            $pdo->exec("
+                ALTER TABLE `accounts`
+                ADD COLUMN `temp_password_expires_at` DATETIME NULL DEFAULT NULL
+            ");
+        }
+        $checked = true;
+    } catch (Throwable $e) {
+        error_log('PERSYS ensure_temp_password_column warning: ' . $e->getMessage());
+    }
+}
+
+/* ============================================================
+ * SHARED CASE NORMALIZATION & STRICT FORMAT VALIDATION HELPERS
+ * ============================================================ */
+
+/**
+ * Normalize an employee's name to uniform ALL CAPS (Unicode-safe) for `employees` table.
+ * Examples:
+ *   "cHe"          -> "CHE"
+ *   "cherry-lyn"   -> "CHERRY-LYN"
+ *   "ma. grecel"   -> "MA. GRECEL"
+ *   "añonuevo"     -> "AÑONUEVO"
+ */
+function persys_normalize_employee_name(string $value): string
+{
+    $cleaned = preg_replace('/\s+/', ' ', trim($value));
+    if ($cleaned === null || $cleaned === '') {
+        return '';
+    }
+    if (function_exists('mb_strtoupper')) {
+        return mb_strtoupper($cleaned, 'UTF-8');
+    }
+    return strtoupper($cleaned);
+}
+
+/**
+ * Normalize a person's name to clean Title Case (Unicode-safe).
+ * Examples:
+ *   "cHe"          -> "Che"
+ *   "cherry-lyn"   -> "Cherry-Lyn"
+ *   "ma. grecel"   -> "Ma. Grecel"
+ *   "AÑONUEVO"     -> "Añonuevo"
+ */
+function persys_normalize_person_name(string $value): string
+{
+    $cleaned = preg_replace('/\s+/', ' ', trim($value));
+    if ($cleaned === null || $cleaned === '') {
+        return '';
+    }
+    if (function_exists('mb_convert_case')) {
+        return mb_convert_case($cleaned, MB_CASE_TITLE, 'UTF-8');
+    }
+    return ucwords(strtolower($cleaned));
+}
+
+/**
+ * Normalize a title/label (roles, leave types, activities, custom positions)
+ * to consistent Title Case while preserving uppercase acronyms (e.g. VAWC, OIC, CESO)
+ * and Roman numerals (I–VI).
+ */
+function persys_normalize_title(string $value): string
+{
+    $cleaned = preg_replace('/\s+/', ' ', trim($value));
+    if ($cleaned === null || $cleaned === '') {
+        return '';
+    }
+
+    $acronyms = ['VAWC', 'OIC', 'CESO', 'DEPED', 'CSC', 'HR', 'IT', 'ICT', 'SHS', 'JHS'];
+    $romans   = ['I', 'II', 'III', 'IV', 'V', 'VI'];
+
+    $tokens = explode(' ', $cleaned);
+    $out = [];
+    foreach ($tokens as $tok) {
+        $upper = strtoupper($tok);
+        if (in_array($upper, $acronyms, true) || in_array($upper, $romans, true)) {
+            $out[] = $upper;
+            continue;
+        }
+        // Handle slash-separated or hyphenated words (e.g. "Mandatory/Forced", "Non-Teaching")
+        $parts = preg_split('/([\/\-()])/', $tok, -1, PREG_SPLIT_DELIM_CAPTURE);
+        if (!is_array($parts)) {
+            $out[] = persys_normalize_person_name($tok);
+            continue;
+        }
+        $rebuilt = '';
+        foreach ($parts as $p) {
+            if ($p === '' || in_array($p, ['/', '-', '(', ')'], true)) {
+                $rebuilt .= $p;
+                continue;
+            }
+            $pUp = strtoupper($p);
+            if (in_array($pUp, $acronyms, true) || in_array($pUp, $romans, true)) {
+                $rebuilt .= $pUp;
+            } else {
+                $rebuilt .= persys_normalize_person_name($p);
+            }
+        }
+        $out[] = $rebuilt;
+    }
+
+    return implode(' ', $out);
+}
+
+/**
+ * Normalize an email address to lowercase trimmed format.
+ */
+function persys_normalize_email(string $value): string
+{
+    return strtolower(trim($value));
+}
+
+/**
+ * Validate and normalize `sex` ('Male' or 'Female').
+ *
+ * @return array{ok: bool, value?: string, error?: string}
+ */
+function persys_validate_sex(string $raw): array
+{
+    $norm = strtolower(trim($raw));
+    if ($norm === 'male' || $norm === 'm') {
+        return ['ok' => true, 'value' => 'Male'];
+    }
+    if ($norm === 'female' || $norm === 'f') {
+        return ['ok' => true, 'value' => 'Female'];
+    }
+    return ['ok' => false, 'error' => 'Sex must be Male or Female.'];
+}
+
+/**
+ * Validate Employee Number: strictly 7 digits (`0000000`).
+ *
+ * @return array{ok: bool, value?: string, error?: string}
+ */
+function persys_validate_employee_number(string $raw): array
+{
+    $cleaned = trim($raw);
+    if (!preg_match('/^\d{7}$/', $cleaned)) {
+        return [
+            'ok'    => false,
+            'error' => 'Employee number must be exactly 7 digits (0000000 format, e.g. 5499857).',
+        ];
+    }
+    return ['ok' => true, 'value' => $cleaned];
+}
+
+/**
+ * Validate & normalize Plantilla Item Number to uppercase:
+ *   OSEC-DECSB-<PLANTILLA_CODE>-000000-<YYYY>
+ * Strictly requires a hyphen after OSEC-DECSB and an exact match with the selected position's plantilla_code.
+ *
+ * @return array{ok: bool, value?: string, error?: string}
+ */
+function persys_validate_plantilla_number(string $raw, string $expectedCode): array
+{
+    $normalized = strtoupper(trim($raw));
+    $code       = strtoupper(trim($expectedCode));
+
+    if ($code === '') {
+        return [
+            'ok'    => false,
+            'error' => 'Selected position does not have a Plantilla Position Code configured in Reference Data.',
+        ];
+    }
+
+    $pattern = '/^OSEC-DECSB-' . preg_quote($code, '/') . '-\d{6}-(19|20)\d{2}$/';
+    if (!preg_match($pattern, $normalized)) {
+        return [
+            'ok'    => false,
+            'error' => sprintf(
+                'Plantilla item number must follow OSEC-DECSB-%s-000000-YYYY format (e.g. OSEC-DECSB-%s-270001-2026).',
+                $code,
+                $code
+            ),
+        ];
+    }
+
+    return ['ok' => true, 'value' => $normalized];
+}
+
+

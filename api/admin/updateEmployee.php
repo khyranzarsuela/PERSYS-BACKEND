@@ -60,7 +60,9 @@ try {
         'last_name',
         'first_name',
         'middle_name',
+        'sex',
         'plantilla_item_number',
+        'position_id',
         'position',
         'salary_grade',
         'step_increment',
@@ -85,8 +87,8 @@ try {
         'employee_number' => 'Employee number',
         'last_name' => 'Last name',
         'first_name' => 'First name',
+        'sex' => 'Sex',
         'plantilla_item_number' => 'Plantilla item number',
-        'position' => 'Position',
         'salary_grade' => 'Salary grade',
         'step_increment' => 'Step increment',
         'date_original_appointment' => 'Date of original appointment',
@@ -98,6 +100,26 @@ try {
             update_validation_error($label . ' is required.');
         }
     }
+
+    // Consistent casing normalization (uniform ALL CAPS for employee names)
+    $input['last_name']   = persys_normalize_employee_name($input['last_name']);
+    $input['first_name']  = persys_normalize_employee_name($input['first_name']);
+    $input['middle_name'] = $input['middle_name'] !== ''
+        ? persys_normalize_employee_name($input['middle_name'])
+        : '';
+    $input['deped_email'] = persys_normalize_email($input['deped_email']);
+
+    $empNumCheck = persys_validate_employee_number($input['employee_number']);
+    if (!$empNumCheck['ok']) {
+        update_validation_error($empNumCheck['error']);
+    }
+    $input['employee_number'] = $empNumCheck['value'];
+
+    $sexCheck = persys_validate_sex($input['sex']);
+    if (!$sexCheck['ok']) {
+        update_validation_error($sexCheck['error']);
+    }
+    $input['sex'] = $sexCheck['value'];
 
     foreach (['salary_grade', 'step_increment'] as $field) {
         if (
@@ -135,9 +157,33 @@ try {
         update_validation_error('Invalid DepEd email address.');
     }
 
-   
-
     $pdo = db();
+
+    // Validate position against `positions` table
+    $posRow = null;
+    if ($input['position_id'] !== '' && ctype_digit($input['position_id'])) {
+        $posStmt = $pdo->prepare('SELECT position_id, position_name, plantilla_code FROM positions WHERE position_id = ? LIMIT 1');
+        $posStmt->execute([(int) $input['position_id']]);
+        $posRow = $posStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    } elseif ($input['position'] !== '') {
+        $posStmt = $pdo->prepare('SELECT position_id, position_name, plantilla_code FROM positions WHERE LOWER(position_name) = LOWER(?) LIMIT 1');
+        $posStmt->execute([$input['position']]);
+        $posRow = $posStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+
+    if (!$posRow) {
+        update_validation_error('Please select a valid Position from the available Positions list.');
+    }
+
+    $positionId    = (int) $posRow['position_id'];
+    $plantillaCode = trim((string) ($posRow['plantilla_code'] ?? ''));
+
+    $plantillaCheck = persys_validate_plantilla_number($input['plantilla_item_number'], $plantillaCode);
+    if (!$plantillaCheck['ok']) {
+        update_validation_error($plantillaCheck['error']);
+    }
+    $input['plantilla_item_number'] = $plantillaCheck['value'];
+
     $pdo->beginTransaction();
 
     // Lock the selected employee while updating.
@@ -263,8 +309,9 @@ try {
             last_name = :last_name,
             first_name = :first_name,
             middle_name = :middle_name,
+            sex = :sex,
             plantilla_item_number = :plantilla_item_number,
-            position = :position,
+            position_id = :position_id,
             salary_grade = :salary_grade,
             step_increment = :step_increment,
             date_original_appointment = :date_original_appointment,
@@ -280,8 +327,9 @@ try {
         ':first_name' => $input['first_name'],
         ':middle_name' => $input['middle_name'] !== ''
             ? $input['middle_name'] : null,
+        ':sex' => $input['sex'],
         ':plantilla_item_number' => $input['plantilla_item_number'],
-        ':position' => $input['position'],
+        ':position_id' => $positionId,
         ':salary_grade' => (int) $input['salary_grade'],
         ':step_increment' => (int) $input['step_increment'],
         ':date_original_appointment' =>

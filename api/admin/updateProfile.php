@@ -66,7 +66,9 @@ try {
         'last_name',
         'first_name',
         'middle_name',
+        'sex',
         'plantilla_item_number',
+        'position_id',
         'position',
         'salary_grade',
         'step_increment',
@@ -92,9 +94,9 @@ try {
     $required = [
         'last_name'                 => 'Last Name',
         'first_name'                => 'First Name',
+        'sex'                       => 'Sex',
         'employee_number'           => 'Employee Number',
         'plantilla_item_number'     => 'Plantilla Item Number',
-        'position'                  => 'Position',
         'salary_grade'              => 'Salary Grade',
         'step_increment'            => 'Step Increment',
         'date_original_appointment' => 'Date of Original Appointment',
@@ -107,6 +109,26 @@ try {
             profile_validation_error($label . ' is required.');
         }
     }
+
+    // Consistent casing normalization (uniform ALL CAPS for employee names)
+    $input['last_name']   = persys_normalize_employee_name($input['last_name']);
+    $input['first_name']  = persys_normalize_employee_name($input['first_name']);
+    $input['middle_name'] = $input['middle_name'] !== ''
+        ? persys_normalize_employee_name($input['middle_name'])
+        : '';
+    $input['deped_email'] = persys_normalize_email($input['deped_email']);
+
+    $empNumCheck = persys_validate_employee_number($input['employee_number']);
+    if (!$empNumCheck['ok']) {
+        profile_validation_error($empNumCheck['error']);
+    }
+    $input['employee_number'] = $empNumCheck['value'];
+
+    $sexCheck = persys_validate_sex($input['sex']);
+    if (!$sexCheck['ok']) {
+        profile_validation_error($sexCheck['error']);
+    }
+    $input['sex'] = $sexCheck['value'];
 
     foreach (['salary_grade', 'step_increment'] as $field) {
         if (!ctype_digit($input[$field]) || (int) $input[$field] < 1) {
@@ -138,8 +160,8 @@ try {
     $shouldUpdatePassword = ($newPassword !== '' || $confirmPassword !== '');
 
     if ($shouldUpdatePassword) {
-        if (strlen($newPassword) < 6) {
-            profile_validation_error('New Password must be at least 6 characters long.');
+        if (strlen($newPassword) < PERSYS_MIN_PASSWORD_LENGTH) {
+            profile_validation_error('New Password must be at least ' . PERSYS_MIN_PASSWORD_LENGTH . ' characters long.');
         }
         if ($newPassword !== $confirmPassword) {
             profile_validation_error('New Password and Confirm Password do not match.');
@@ -148,6 +170,34 @@ try {
 
     $pdo = db();
     ensure_account_media_columns($pdo);
+    ensure_temp_password_column($pdo);
+
+    // Validate position against `positions` table
+    $posRow = null;
+    if ($input['position_id'] !== '' && ctype_digit($input['position_id'])) {
+        $posStmt = $pdo->prepare('SELECT position_id, position_name, plantilla_code FROM positions WHERE position_id = ? LIMIT 1');
+        $posStmt->execute([(int) $input['position_id']]);
+        $posRow = $posStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    } elseif ($input['position'] !== '') {
+        $posStmt = $pdo->prepare('SELECT position_id, position_name, plantilla_code FROM positions WHERE LOWER(position_name) = LOWER(?) LIMIT 1');
+        $posStmt->execute([$input['position']]);
+        $posRow = $posStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+
+    if (!$posRow) {
+        profile_validation_error('Please select a valid Position from the available Positions list.');
+    }
+
+    $positionId    = (int) $posRow['position_id'];
+    $positionName  = (string) $posRow['position_name'];
+    $plantillaCode = trim((string) ($posRow['plantilla_code'] ?? ''));
+
+    $plantillaCheck = persys_validate_plantilla_number($input['plantilla_item_number'], $plantillaCode);
+    if (!$plantillaCheck['ok']) {
+        profile_validation_error($plantillaCheck['error']);
+    }
+    $input['plantilla_item_number'] = $plantillaCheck['value'];
+
     $pdo->beginTransaction();
 
     // Lock the logged-in admin's own employee & account rows
@@ -241,8 +291,9 @@ try {
             last_name                 = :last_name,
             first_name                = :first_name,
             middle_name               = :middle_name,
+            sex                       = :sex,
             plantilla_item_number     = :plantilla_item_number,
-            position                  = :position,
+            position_id               = :position_id,
             salary_grade              = :salary_grade,
             step_increment            = :step_increment,
             date_original_appointment = :date_original_appointment,
@@ -257,8 +308,9 @@ try {
         ':last_name'                 => $input['last_name'],
         ':first_name'                => $input['first_name'],
         ':middle_name'               => $input['middle_name'] !== '' ? $input['middle_name'] : null,
+        ':sex'                       => $input['sex'],
         ':plantilla_item_number'     => $input['plantilla_item_number'],
-        ':position'                  => $input['position'],
+        ':position_id'               => $positionId,
         ':salary_grade'              => (int) $input['salary_grade'],
         ':step_increment'            => (int) $input['step_increment'],
         ':date_original_appointment' => $input['date_original_appointment'],
@@ -272,7 +324,8 @@ try {
         $updateAccStmt = $pdo->prepare("
             UPDATE accounts
             SET username = :username,
-                password_hash = :password_hash
+                password_hash = :password_hash,
+                temp_password_expires_at = NULL
             WHERE account_id = :account_id
         ");
         $updateAccStmt->execute([
@@ -297,8 +350,9 @@ try {
 
     $pdo->commit();
 
-    // Sync session username immediately
+    // Sync session username & position immediately
     $_SESSION['username'] = $input['username'];
+    $_SESSION['position'] = $positionName;
 
     send_update_profile_json(200, [
         'success' => true,

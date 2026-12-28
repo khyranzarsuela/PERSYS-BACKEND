@@ -74,7 +74,8 @@ try {
             t.transaction_id,
             t.credit_type_id,
             t.credit_amount,
-            t.activity_name,
+            t.activity_id,
+            COALESCE(act.activity_name, '') AS activity_name,
             t.activity_start_date,
             t.activity_end_date,
             sct.credit_type_name,
@@ -87,6 +88,8 @@ try {
         FROM service_credit_transactions t
         INNER JOIN employees e
             ON e.employee_id = t.employee_id
+        LEFT JOIN activities act
+            ON act.activity_id = t.activity_id
         LEFT JOIN service_credit_types sct
             ON sct.credit_type_id = t.credit_type_id
         WHERE t.upload_batch_id = ?

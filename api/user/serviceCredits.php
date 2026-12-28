@@ -93,7 +93,17 @@ try {
         SELECT
             sct.transaction_id,
             sct.credit_type_id,
-            sct.activity_name,
+            sct.activity_id,
+            COALESCE(
+                act.activity_name,
+                CASE
+                    WHEN sct.transaction_type = 'DEDUCTED' AND lr.request_number IS NOT NULL
+                    THEN CONCAT('Leave deduction - ', lr.request_number)
+                    WHEN sct.transaction_type = 'DEDUCTED'
+                    THEN 'Leave deduction'
+                    ELSE ''
+                END
+            ) AS activity_name,
             sct.activity_start_date,
             sct.activity_end_date,
             sct.credit_amount,
@@ -108,6 +118,10 @@ try {
                 END
             ) AS credit_type_name
         FROM service_credit_transactions sct
+        LEFT JOIN activities act
+            ON act.activity_id = sct.activity_id
+        LEFT JOIN leave_requests lr
+            ON lr.leave_request_id = sct.leave_request_id
         LEFT JOIN service_credit_types sty
             ON sty.credit_type_id = sct.credit_type_id
         WHERE sct.employee_id = ?

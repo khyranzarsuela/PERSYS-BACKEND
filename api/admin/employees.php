@@ -47,7 +47,10 @@ try {
             e.first_name,
             e.middle_name,
             e.plantilla_item_number,
-            e.position,
+            e.position_id,
+            p.position_name AS position,
+            p.plantilla_code,
+            e.sex,
             e.salary_grade,
             e.step_increment,
             e.date_original_appointment,
@@ -64,6 +67,9 @@ try {
 
         FROM employees e
 
+        LEFT JOIN positions p
+            ON p.position_id = e.position_id
+
         LEFT JOIN accounts a
             ON a.employee_id = e.employee_id
 
@@ -71,8 +77,8 @@ try {
             ON r.role_id = a.role_id
 
         ORDER BY
-            e.last_name ASC,
-            e.first_name ASC
+            e.created_at DESC,
+            e.employee_id DESC
     ");
 
     $stmt->execute();

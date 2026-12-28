@@ -13,6 +13,8 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 
 $login = trim((string) ($_POST['login'] ?? ''));
 $password = (string) ($_POST['password'] ?? '');
+$rememberRaw = strtolower(trim((string) ($_POST['rememberMe'] ?? '')));
+$rememberMe = in_array($rememberRaw, ['1', 'true', 'on', 'yes'], true);
 
 if ($login === '' || $password === '') {
     $_SESSION['login_error'] = 'Please enter your email/username and password.';
@@ -28,7 +30,10 @@ if ($login === '' || $password === '') {
  * We intentionally use fetchAll() because one employee can now
  * have multiple accounts with the same DepEd email.
  */
-$stmt = db()->prepare(
+$pdo = db();
+ensure_temp_password_column($pdo);
+
+$stmt = $pdo->prepare(
     'SELECT 
         accounts.account_id,
         accounts.employee_id,
@@ -36,7 +41,13 @@ $stmt = db()->prepare(
         roles.role_name,
         employees.deped_email,
         accounts.username,
-        accounts.password_hash
+        accounts.password_hash,
+        CASE
+            WHEN accounts.temp_password_expires_at IS NOT NULL
+             AND accounts.temp_password_expires_at < NOW()
+            THEN 1
+            ELSE 0
+        END AS is_temp_password_expired
      FROM accounts
      INNER JOIN employees
         ON accounts.employee_id = employees.employee_id
@@ -63,7 +74,10 @@ $user = false;
  * the authenticated account.
  */
 foreach ($accounts as $account) {
-    if (password_verify($password, $account['password_hash'])) {
+    if (
+        (int) ($account['is_temp_password_expired'] ?? 0) === 0 &&
+        password_verify($password, $account['password_hash'])
+    ) {
         $user = $account;
         break;
     }
@@ -82,6 +96,7 @@ if (!$user) {
  * Prevent session fixation after successful login.
  */
 session_regenerate_id(true);
+apply_remember_login_cookie($rememberMe, $login);
 
 /*
  * Store the authenticated ACCOUNT information.

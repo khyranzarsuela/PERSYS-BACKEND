@@ -33,6 +33,32 @@ $empId = (int) $_SESSION['employee_id'];
 try {
     $pdo = db();
 
+    // Read logged-in employee's sex from `employees` table (never asked on the leave form)
+    $empSexStmt = $pdo->prepare("SELECT sex FROM employees WHERE employee_id = ? LIMIT 1");
+    $empSexStmt->execute([$empId]);
+    $empSex = trim((string) ($empSexStmt->fetchColumn() ?: ''));
+
+    $isLeaveAllowedForSex = static function (string $leaveName, string $sex): bool {
+        $normName = strtolower(trim($leaveName));
+        $normSex  = strtolower(trim($sex));
+        if ($normSex === '') {
+            return true;
+        }
+        $isFemaleOnly =
+            str_contains($normName, 'maternity') ||
+            str_contains($normName, 'benefits for women') ||
+            str_contains($normName, 'vawc');
+        $isMaleOnly = str_contains($normName, 'paternity');
+
+        if ($isFemaleOnly && $normSex !== 'female') {
+            return false;
+        }
+        if ($isMaleOnly && $normSex !== 'male') {
+            return false;
+        }
+        return true;
+    };
+
     try {
         $colStmt = $pdo->query("SHOW COLUMNS FROM `leave_requests` LIKE 'disapproval_notes'");
         if (!$colStmt || $colStmt->fetch() === false) {
@@ -93,7 +119,7 @@ try {
     // ── GET — fetch leave types + all requests for this employee ──
     if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
-        // Active leave types for the form dropdown
+        // Active leave types for the form dropdown (filtered automatically by employee's sex)
         $stmtLT = $pdo->prepare(
             "SELECT leave_type_id, leave_type_name
              FROM leave_types
@@ -101,7 +127,10 @@ try {
              ORDER BY leave_type_id ASC"
         );
         $stmtLT->execute();
-        $leaveTypes = $stmtLT->fetchAll(PDO::FETCH_ASSOC);
+        $leaveTypes = array_values(array_filter(
+            $stmtLT->fetchAll(PDO::FETCH_ASSOC),
+            static fn(array $lt): bool => $isLeaveAllowedForSex((string) ($lt['leave_type_name'] ?? ''), $empSex)
+        ));
 
         // All leave requests for this employee
         $stmtReqs = $pdo->prepare(
@@ -174,6 +203,13 @@ try {
             send_request_json(422, [
                 'success' => false,
                 'message' => 'The selected leave type is not available.'
+            ]);
+        }
+
+        if (!$isLeaveAllowedForSex((string) $leaveTypeName, $empSex)) {
+            send_request_json(422, [
+                'success' => false,
+                'message' => sprintf('%s is not applicable to your employee record.', (string) $leaveTypeName)
             ]);
         }
 

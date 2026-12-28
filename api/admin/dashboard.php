@@ -90,12 +90,14 @@ try {
             e.first_name,
             e.middle_name,
             e.last_name,
-            e.position,
+            p.position_name AS position,
             e.personnel_type,
             lt.leave_type_name
         FROM leave_requests lr
         INNER JOIN employees e
             ON lr.employee_id = e.employee_id
+        LEFT JOIN positions p
+            ON p.position_id = e.position_id
         INNER JOIN leave_types lt
             ON lr.leave_type_id = lt.leave_type_id
         LEFT JOIN service_credit_types sct

@@ -51,7 +51,9 @@ try {
             e.first_name,
             e.middle_name,
             e.plantilla_item_number,
-            e.position,
+            e.sex,
+            e.position_id,
+            p.position_name AS position,
             e.salary_grade,
             e.step_increment,
             e.date_original_appointment,
@@ -59,6 +61,8 @@ try {
             e.deped_email,
             a.username
         FROM employees e
+        LEFT JOIN positions p
+            ON p.position_id = e.position_id
         INNER JOIN accounts a
             ON a.employee_id = e.employee_id
         WHERE e.employee_id = ?
@@ -93,6 +97,8 @@ try {
                 'first_name'                => $profile['first_name'],
                 'middle_name'               => $profile['middle_name'],
                 'plantilla_item_number'     => $profile['plantilla_item_number'],
+                'sex'                       => $profile['sex'] ?? null,
+                'position_id'               => isset($profile['position_id']) ? (int) $profile['position_id'] : null,
                 'position'                  => $profile['position'],
                 'salary_grade'              => $profile['salary_grade'],
                 'step_increment'            => $profile['step_increment'],

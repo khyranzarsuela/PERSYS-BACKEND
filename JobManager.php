@@ -404,11 +404,13 @@ final class JobManager
                     ' ',
                     e.last_name
                 ) AS full_name,
-                e.position,
+                p.position_name AS position,
                 r.role_name
             FROM accounts a
             INNER JOIN employees e
                 ON e.employee_id = a.employee_id
+            LEFT JOIN positions p
+                ON p.position_id = e.position_id
             LEFT JOIN roles r
                 ON r.role_id = a.role_id
             WHERE a.is_active = 1
@@ -674,7 +676,7 @@ HTML;
 
         $activitiesStmt = $this->pdo->prepare("
             SELECT
-                t.activity_name,
+                act.activity_name,
                 COALESCE(t.activity_start_date, DATE(t.created_at)) AS act_start,
                 t.activity_end_date AS act_end,
                 t.credit_amount,
@@ -687,6 +689,8 @@ HTML;
                     END
                 ) AS pool_name
             FROM service_credit_transactions t
+            LEFT JOIN activities act
+                ON act.activity_id = t.activity_id
             LEFT JOIN service_credit_types sct
                 ON sct.credit_type_id = t.credit_type_id
             WHERE t.employee_id = :emp_id

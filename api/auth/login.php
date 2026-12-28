@@ -28,6 +28,8 @@ start_app_session();
 
 $login = trim((string) ($_POST['login'] ?? ''));
 $password = (string) ($_POST['password'] ?? '');
+$rememberRaw = strtolower(trim((string) ($_POST['rememberMe'] ?? '')));
+$rememberMe = in_array($rememberRaw, ['1', 'true', 'on', 'yes'], true);
 
 if ($login === '' || $password === '') {
     send_json(400, [
@@ -37,14 +39,23 @@ if ($login === '' || $password === '') {
 }
 
 try {
-    $stmt = db()->prepare(
+    $pdo = db();
+    ensure_temp_password_column($pdo);
+
+    $stmt = $pdo->prepare(
         'SELECT
             accounts.account_id,
             accounts.employee_id,
             accounts.role_id,
             roles.role_name,
             accounts.username,
-            accounts.password_hash
+            accounts.password_hash,
+            CASE
+                WHEN accounts.temp_password_expires_at IS NOT NULL
+                 AND accounts.temp_password_expires_at < NOW()
+                THEN 1
+                ELSE 0
+            END AS is_temp_password_expired
          FROM accounts
          INNER JOIN employees
             ON accounts.employee_id = employees.employee_id
@@ -63,7 +74,10 @@ try {
     $user = false;
 
     foreach ($accounts as $account) {
-        if (password_verify($password, $account['password_hash'])) {
+        if (
+            (int) ($account['is_temp_password_expired'] ?? 0) === 0 &&
+            password_verify($password, $account['password_hash'])
+        ) {
             $user = $account;
             break;
         }
@@ -77,6 +91,7 @@ try {
     }
 
     session_regenerate_id(true);
+    apply_remember_login_cookie($rememberMe, $login);
 
     $_SESSION['account_id']  = (int) $user['account_id'];
     $_SESSION['employee_id'] = (int) $user['employee_id'];

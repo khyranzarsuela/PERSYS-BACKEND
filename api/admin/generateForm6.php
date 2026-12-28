@@ -45,7 +45,7 @@ $stmt = $pdo->prepare("
         e.last_name,
         e.first_name,
         e.middle_name,
-        e.position,
+        p.position_name AS position,
         EXISTS (
             SELECT 1
             FROM accounts AS a
@@ -57,6 +57,8 @@ $stmt = $pdo->prepare("
     FROM leave_requests AS lr
     INNER JOIN employees AS e
         ON e.employee_id = lr.employee_id
+    LEFT JOIN positions AS p
+        ON p.position_id = e.position_id
     INNER JOIN leave_types AS lt
         ON lt.leave_type_id = lr.leave_type_id
     WHERE lr.leave_request_id = :request_id
@@ -292,6 +294,117 @@ if (!empty($request['start_datetime'])) {
     $pdf->SetFont('Arial', 'B', 8);
     $pdf->SetXY(20, 195);
     $pdf->Write(5, $inclusiveDates);
+}
+
+// ── Dynamic Section 7 Signatories from `leave_signatories` ──────
+try {
+    $sigTemplateType = $isPrincipalApplicant ? 'SCHOOL_HEAD' : 'REGULAR';
+    $sigStmt = $pdo->prepare("
+        SELECT slot_code, signatory_name, signatory_position
+        FROM leave_signatories
+        WHERE UPPER(template_type) = ?
+          AND is_active = 1
+    ");
+    $sigStmt->execute([$sigTemplateType]);
+    $sigRows = $sigStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    if (!empty($sigRows)) {
+        $sigBySlot = [];
+        foreach ($sigRows as $sr) {
+            $slot = strtoupper(trim((string) ($sr['slot_code'] ?? '')));
+            if ($slot !== '') {
+                $sigBySlot[$slot] = $sr;
+            }
+        }
+
+        $pw = (float) $pageSize['width'];
+        $ph = (float) $pageSize['height'];
+
+        $drawSignatorySlot = static function (
+            Fpdi $pdfDoc,
+            float $boxX,
+            float $boxY,
+            float $boxW,
+            float $boxH,
+            float $lineY,
+            string $name,
+            string $positionText
+        ): void {
+            // Mask the static baked-in signatory area cleanly
+            $pdfDoc->SetFillColor(255, 255, 255);
+            $pdfDoc->Rect($boxX, $boxY, $boxW, $boxH, 'F');
+
+            // Draw signature rule line
+            $pdfDoc->SetDrawColor(0, 0, 0);
+            $pdfDoc->SetLineWidth(0.25);
+            $linePad = $boxW * 0.14;
+            $pdfDoc->Line($boxX + $linePad, $lineY, $boxX + $boxW - $linePad, $lineY);
+
+            // Print signatory name (bold, centered) right above the line
+            $pdfDoc->SetTextColor(0, 0, 0);
+            $pdfDoc->SetFont('Arial', 'B', 8);
+            $pdfDoc->SetXY($boxX, $lineY - 4.2);
+            $pdfDoc->Cell($boxW, 4, $name, 0, 0, 'C');
+
+            // Print signatory position/title (supports multiple lines) below the line
+            $posLines = array_values(array_filter(
+                array_map('trim', preg_split('/\r\n|\r|\n/', $positionText) ?: []),
+                static fn(string $l): bool => $l !== ''
+            ));
+            $pdfDoc->SetFont('Arial', '', 7.5);
+            $curY = $lineY + 0.8;
+            foreach ($posLines as $line) {
+                $pdfDoc->SetXY($boxX, $curY);
+                $pdfDoc->Cell($boxW, 3.6, $line, 0, 0, 'C');
+                $curY += 3.6;
+            }
+        };
+
+        // 7.A — Certification of Leave Credits (left box)
+        if (isset($sigBySlot['7A'])) {
+            $drawSignatorySlot(
+                $pdf,
+                $pw * 0.04,
+                $ph * 0.695,
+                $pw * 0.45,
+                $ph * 0.038,
+                $ph * 0.717,
+                trim((string) $sigBySlot['7A']['signatory_name']),
+                trim((string) $sigBySlot['7A']['signatory_position'])
+            );
+        }
+
+        // 7.B — Recommendation / Immediate Supervisor (right box)
+        if (isset($sigBySlot['7B'])) {
+            $drawSignatorySlot(
+                $pdf,
+                $pw * 0.56,
+                $ph * 0.690,
+                $pw * 0.40,
+                $ph * 0.045,
+                $ph * 0.717,
+                trim((string) $sigBySlot['7B']['signatory_name']),
+                trim((string) $sigBySlot['7B']['signatory_position'])
+            );
+        }
+
+        // 7.C — Approving Officer (bottom center box)
+        if (isset($sigBySlot['7C'])) {
+            $drawSignatorySlot(
+                $pdf,
+                $pw * 0.22,
+                $ph * 0.835,
+                $pw * 0.56,
+                $ph * 0.075,
+                $ph * 0.861,
+                trim((string) $sigBySlot['7C']['signatory_name']),
+                trim((string) $sigBySlot['7C']['signatory_position'])
+            );
+        }
+    }
+} catch (Throwable $sigErr) {
+    // Non-fatal: fall back to static PDF template signatories if table unavailable
+    error_log('PERSYS Form 6 signatory overlay warning: ' . $sigErr->getMessage());
 }
 
 // ── Stream PDF inline (single clean header set + Content-Length) ──

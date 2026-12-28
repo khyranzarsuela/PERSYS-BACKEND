@@ -43,13 +43,14 @@ try {
     require_view_json(VIEW_ADMIN);
     require_principal_feature_json('can_edit_employees', 'Adding employees is disabled for Principal accounts.');
 
-    // Accept the existing HTML form fields.
     $fields = [
         'employee_number',
         'last_name',
         'first_name',
         'middle_name',
+        'sex',
         'plantilla_item_number',
+        'position_id',
         'position',
         'salary_grade',
         'step_increment',
@@ -71,13 +72,13 @@ try {
         $input[$field] = trim($value);
     }
 
-    // Required fields (same rules as original).
+    // Required fields
     $required = [
         'employee_number' => 'Employee number',
         'last_name' => 'Last name',
         'first_name' => 'First name',
+        'sex' => 'Sex',
         'plantilla_item_number' => 'Plantilla item number',
-        'position' => 'Position',
         'salary_grade' => 'Salary grade',
         'step_increment' => 'Step increment',
         'date_original_appointment' => 'Date of original appointment',
@@ -90,6 +91,28 @@ try {
             employee_validation_error($label . ' is required.');
         }
     }
+
+    // Normalize employee names (uniform ALL CAPS) and email (lowercase)
+    $input['last_name']   = persys_normalize_employee_name($input['last_name']);
+    $input['first_name']  = persys_normalize_employee_name($input['first_name']);
+    $input['middle_name'] = $input['middle_name'] !== ''
+        ? persys_normalize_employee_name($input['middle_name'])
+        : '';
+    $input['deped_email'] = persys_normalize_email($input['deped_email']);
+
+    // Employee Number format: strictly 7 digits (0000000)
+    $empNumCheck = persys_validate_employee_number($input['employee_number']);
+    if (!$empNumCheck['ok']) {
+        employee_validation_error($empNumCheck['error']);
+    }
+    $input['employee_number'] = $empNumCheck['value'];
+
+    // Sex validation: Male or Female
+    $sexCheck = persys_validate_sex($input['sex']);
+    if (!$sexCheck['ok']) {
+        employee_validation_error($sexCheck['error']);
+    }
+    $input['sex'] = $sexCheck['value'];
 
     // Numeric validation.
     foreach (['salary_grade', 'step_increment'] as $field) {
@@ -146,6 +169,32 @@ try {
     }
 
     $pdo = db();
+
+    // Validate position against `positions` table (by position_id or position_name)
+    $posRow = null;
+    if ($input['position_id'] !== '' && ctype_digit($input['position_id'])) {
+        $posStmt = $pdo->prepare('SELECT position_id, position_name, plantilla_code FROM positions WHERE position_id = ? LIMIT 1');
+        $posStmt->execute([(int) $input['position_id']]);
+        $posRow = $posStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    } elseif ($input['position'] !== '') {
+        $posStmt = $pdo->prepare('SELECT position_id, position_name, plantilla_code FROM positions WHERE LOWER(position_name) = LOWER(?) LIMIT 1');
+        $posStmt->execute([$input['position']]);
+        $posRow = $posStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+    }
+
+    if (!$posRow) {
+        employee_validation_error('Please select a valid Position from the available Positions list.');
+    }
+
+    $positionId   = (int) $posRow['position_id'];
+    $plantillaCode = trim((string) ($posRow['plantilla_code'] ?? ''));
+
+    // Plantilla format: OSEC-DECSB-<plantilla_code>-000000-<YYYY> (normalized UPPERCASE)
+    $plantillaCheck = persys_validate_plantilla_number($input['plantilla_item_number'], $plantillaCode);
+    if (!$plantillaCheck['ok']) {
+        employee_validation_error($plantillaCheck['error']);
+    }
+    $input['plantilla_item_number'] = $plantillaCheck['value'];
 
     // Duplicate employee number.
     $check = $pdo->prepare(
@@ -205,8 +254,9 @@ try {
             last_name,
             first_name,
             middle_name,
+            sex,
             plantilla_item_number,
-            position,
+            position_id,
             salary_grade,
             step_increment,
             date_original_appointment,
@@ -218,8 +268,9 @@ try {
             :last_name,
             :first_name,
             :middle_name,
+            :sex,
             :plantilla_item_number,
-            :position,
+            :position_id,
             :salary_grade,
             :step_increment,
             :date_original_appointment,
@@ -235,8 +286,9 @@ try {
         ':first_name' => $input['first_name'],
         ':middle_name' => $input['middle_name'] !== ''
             ? $input['middle_name'] : null,
+        ':sex' => $input['sex'],
         ':plantilla_item_number' => $input['plantilla_item_number'],
-        ':position' => $input['position'],
+        ':position_id' => $positionId,
         ':salary_grade' => (int) $input['salary_grade'],
         ':step_increment' => (int) $input['step_increment'],
         ':date_original_appointment' =>

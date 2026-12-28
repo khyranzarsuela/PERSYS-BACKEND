@@ -167,6 +167,22 @@ try {
 
     $creditTypes = $typeStatement->fetchAll(PDO::FETCH_ASSOC);
 
+    // Load active activities lookup map (by ID and normalized uppercase name)
+    $actStatement = $pdo->query("
+        SELECT activity_id, activity_name
+        FROM activities
+        WHERE is_active = 1
+    ");
+    $activeActivities = $actStatement ? $actStatement->fetchAll(PDO::FETCH_ASSOC) : [];
+    $activityById = [];
+    $activityByName = [];
+    foreach ($activeActivities as $actRow) {
+        $aid = (int) $actRow['activity_id'];
+        $aname = trim((string) $actRow['activity_name']);
+        $activityById[$aid] = $aname;
+        $activityByName[strtoupper($aname)] = ['id' => $aid, 'name' => $aname];
+    }
+
     $creditTypeMap = [];
 
     foreach ($creditTypes as $type) {
@@ -291,6 +307,10 @@ try {
             $row['employee_name'] ?? ''
         );
 
+        $activityIdRaw = isset($row['activity_id']) && $row['activity_id'] !== ''
+            ? (int) $row['activity_id']
+            : 0;
+
         $activityName = cleanValue(
             $row['name_of_activity'] ?? ''
         );
@@ -358,8 +378,24 @@ try {
         |--------------------------------------------------------------------------
         */
 
-        if ($activityName === '') {
-            $rowErrors[] = 'Activity name is required.';
+        $resolvedActivityId = null;
+        $resolvedActivityName = $activityName;
+        if ($activityIdRaw > 0 && isset($activityById[$activityIdRaw])) {
+            $resolvedActivityId = $activityIdRaw;
+            $resolvedActivityName = $activityById[$activityIdRaw];
+        } elseif ($activityName !== '') {
+            $actKey = strtoupper($activityName);
+            if (isset($activityByName[$actKey])) {
+                $resolvedActivityId = $activityByName[$actKey]['id'];
+                $resolvedActivityName = $activityByName[$actKey]['name'];
+            } else {
+                $rowErrors[] = sprintf(
+                    'Activity "%s" is not in the active Activities list. Please select or add it in Reference Data first.',
+                    $activityName
+                );
+            }
+        } else {
+            $rowErrors[] = 'Activity is required.';
         }
 
         /*
@@ -430,16 +466,11 @@ try {
         |--------------------------------------------------------------------------
         */
 
-        if (
-            $nature !== 'LOCAL' &&
-            $nature !== 'NATIONAL' &&
-            $nature !== 'WELLNESS'
-        ) {
-            $rowErrors[] =
-                'Nature of service credit must be LOCAL, NATIONAL, or WELLNESS.';
+        if ($nature === '') {
+            $rowErrors[] = 'Nature of service credit is required.';
         } elseif (!isset($creditTypeMap[$nature])) {
             $rowErrors[] =
-                "Service credit type {$nature} is not configured in the database.";
+                "Service credit type \"{$nature}\" is not configured in the Service Credit Types table.";
         } elseif ($employee) {
             $empRole = strtolower(trim((string) ($employee['personnel_type'] ?? '')));
             $isNonTeaching = in_array($empRole, ['non-teaching', 'non teaching', 'nt'], true);
@@ -515,8 +546,11 @@ try {
             'deped_email' =>
                 trim((string) ($employee['deped_email'] ?? '')),
 
+            'activity_id' =>
+                $resolvedActivityId,
+
             'activity_name' =>
-                $activityName,
+                $resolvedActivityName,
 
             'activity_start_date' =>
                 $activityStartDate,
@@ -613,7 +647,7 @@ try {
             employee_id,
             credit_type_id,
             upload_batch_id,
-            activity_name,
+            activity_id,
             activity_start_date,
             activity_end_date,
             credit_amount,
@@ -650,7 +684,7 @@ try {
 
             $uploadBatchId,
 
-            $row['activity_name'],
+            $row['activity_id'],
 
             $row['activity_start_date'],
 

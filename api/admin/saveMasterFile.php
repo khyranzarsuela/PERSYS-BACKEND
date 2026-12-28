@@ -120,11 +120,27 @@ if (count($data['rows']) === 0) {
 |--------------------------------------------------------------------------
 */
 
+$pdo = db();
+
+// Load positions lookup map (by ID and lowercase position_name)
+$positionsRows = $pdo->query('SELECT position_id, position_name, plantilla_code FROM positions')->fetchAll(PDO::FETCH_ASSOC);
+$positionsById = [];
+$positionsByName = [];
+foreach ($positionsRows as $pr) {
+    $pid = (int) $pr['position_id'];
+    $pname = trim((string) $pr['position_name']);
+    $pcode = strtoupper(trim((string) ($pr['plantilla_code'] ?? '')));
+    $entry = ['position_id' => $pid, 'position_name' => $pname, 'plantilla_code' => $pcode];
+    $positionsById[$pid] = $entry;
+    $positionsByName[strtolower($pname)] = $entry;
+}
+
 $validRows = [];
 $invalidRows = [];
 
 $fileEmployeeNumbers = [];
 $fileEmails = [];
+$filePlantillas = [];
 
 foreach ($data['rows'] as $index => $row) {
 
@@ -165,8 +181,16 @@ foreach ($data['rows'] as $index => $row) {
         $row['middle_name'] ?? ''
     );
 
+    $sexRaw = cleanValue(
+        $row['sex'] ?? ''
+    );
+
     $plantillaItemNumber = cleanValue(
         $row['plantilla_item_number'] ?? ''
+    );
+
+    $positionIdRaw = cleanValue(
+        $row['position_id'] ?? ''
     );
 
     $position = cleanValue(
@@ -215,22 +239,69 @@ foreach ($data['rows'] as $index => $row) {
 
     if ($employeeNumber === '') {
         $errors[] = 'Employee number is required.';
+    } else {
+        $empNumCheck = persys_validate_employee_number($employeeNumber);
+        if (!$empNumCheck['ok']) {
+            $errors[] = $empNumCheck['error'];
+        } else {
+            $employeeNumber = $empNumCheck['value'];
+        }
     }
 
     if ($lastName === '') {
         $errors[] = 'Last name is required.';
+    } else {
+        $lastName = persys_normalize_employee_name($lastName);
     }
 
     if ($firstName === '') {
         $errors[] = 'First name is required.';
+    } else {
+        $firstName = persys_normalize_employee_name($firstName);
+    }
+
+    if ($middleName !== '') {
+        $middleName = persys_normalize_employee_name($middleName);
+    }
+
+    $sexValue = '';
+    if ($sexRaw === '') {
+        $errors[] = 'Sex is required (Male or Female).';
+    } else {
+        $sexCheck = persys_validate_sex($sexRaw);
+        if (!$sexCheck['ok']) {
+            $errors[] = $sexCheck['error'];
+        } else {
+            $sexValue = $sexCheck['value'];
+        }
+    }
+
+    // Validate Position against `positions` table
+    $matchedPosition = null;
+    if ($positionIdRaw !== '' && ctype_digit($positionIdRaw) && isset($positionsById[(int) $positionIdRaw])) {
+        $matchedPosition = $positionsById[(int) $positionIdRaw];
+    } elseif ($position !== '') {
+        $posKey = strtolower(preg_replace('/\s+/', ' ', $position));
+        if (isset($positionsByName[$posKey])) {
+            $matchedPosition = $positionsByName[$posKey];
+        } else {
+            $errors[] = sprintf('Position "%s" is not in the Positions table. Add it in Reference Data first.', $position);
+        }
+    } else {
+        $errors[] = 'Position is required.';
     }
 
     if ($plantillaItemNumber === '') {
         $errors[] = 'Plantilla item number is required.';
-    }
-
-    if ($position === '') {
-        $errors[] = 'Position is required.';
+    } elseif ($matchedPosition !== null) {
+        $plantillaCheck = persys_validate_plantilla_number($plantillaItemNumber, $matchedPosition['plantilla_code']);
+        if (!$plantillaCheck['ok']) {
+            $errors[] = $plantillaCheck['error'];
+        } else {
+            $plantillaItemNumber = $plantillaCheck['value'];
+        }
+    } else {
+        $plantillaItemNumber = strtoupper($plantillaItemNumber);
     }
 
     if ($salaryGrade === '') {
@@ -310,16 +381,11 @@ foreach ($data['rows'] as $index => $row) {
     |--------------------------------------------------------------------------
     */
 
-    if (
-        $depedEmail !== '' &&
-        !filter_var(
-            $depedEmail,
-            FILTER_VALIDATE_EMAIL
-        )
-    ) {
-
-        $errors[] =
-            'Invalid DepEd email address.';
+    if ($depedEmail !== '') {
+        $depedEmail = persys_normalize_email($depedEmail);
+        if (!filter_var($depedEmail, FILTER_VALIDATE_EMAIL)) {
+            $errors[] = 'Invalid DepEd email address.';
+        }
     }
 
 
@@ -416,11 +482,17 @@ foreach ($data['rows'] as $index => $row) {
             'middle_name' =>
                 $middleName,
 
+            'sex' =>
+                $sexValue,
+
             'plantilla_item_number' =>
                 $plantillaItemNumber,
 
+            'position_id' =>
+                $matchedPosition ? $matchedPosition['position_id'] : null,
+
             'position' =>
-                $position,
+                $matchedPosition ? $matchedPosition['position_name'] : $position,
 
             'salary_grade' =>
                 (int) $salaryGrade,
@@ -462,19 +534,19 @@ foreach ($data['rows'] as $index => $row) {
 |--------------------------------------------------------------------------
 */
 
-$pdo = db();
-
 $existingEmployees = $pdo
     ->query("
         SELECT
             employee_number,
-            deped_email
+            deped_email,
+            plantilla_item_number
         FROM employees
     ")
     ->fetchAll();
 
 $existingEmployeeNumbers = [];
 $existingEmails = [];
+$existingPlantillas = [];
 
 foreach ($existingEmployees as $employee) {
 
@@ -487,6 +559,10 @@ foreach ($existingEmployees as $employee) {
         strtolower(
             trim($employee['deped_email'])
         );
+
+    if (!empty($employee['plantilla_item_number'])) {
+        $existingPlantillas[] = strtoupper(trim((string) $employee['plantilla_item_number']));
+    }
 }
 
 
@@ -532,6 +608,13 @@ foreach ($validRows as $row) {
 
         $errors[] =
             'DepEd email already exists in the database.';
+    }
+
+    if (
+        $row['plantilla_item_number'] !== '' &&
+        in_array(strtoupper($row['plantilla_item_number']), $existingPlantillas, true)
+    ) {
+        $errors[] = 'Plantilla item number already exists in the database.';
     }
 
 
@@ -591,8 +674,9 @@ try {
             last_name,
             first_name,
             middle_name,
+            sex,
             plantilla_item_number,
-            position,
+            position_id,
             salary_grade,
             step_increment,
             date_original_appointment,
@@ -605,8 +689,9 @@ try {
             :last_name,
             :first_name,
             :middle_name,
+            :sex,
             :plantilla_item_number,
-            :position,
+            :position_id,
             :salary_grade,
             :step_increment,
             :date_original_appointment,
@@ -638,11 +723,14 @@ try {
                     ? $row['middle_name']
                     : null,
 
+            ':sex' =>
+                $row['sex'],
+
             ':plantilla_item_number' =>
                 $row['plantilla_item_number'],
 
-            ':position' =>
-                $row['position'],
+            ':position_id' =>
+                $row['position_id'],
 
             ':salary_grade' =>
                 $row['salary_grade'],

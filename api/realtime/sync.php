@@ -69,7 +69,7 @@ try {
             e.first_name,
             e.middle_name,
             e.plantilla_item_number,
-            e.position,
+            p.position_name AS position,
             e.salary_grade,
             e.step_increment,
             e.date_original_appointment,
@@ -80,6 +80,7 @@ try {
             a.role_id,
             a.is_active
         FROM employees e
+        LEFT JOIN positions p ON p.position_id = e.position_id
         INNER JOIN accounts a ON a.employee_id = e.employee_id
         WHERE e.employee_id = ? AND a.account_id = ?
         LIMIT 1
@@ -353,7 +354,7 @@ try {
                     COALESCE(e.first_name, ''),
                     COALESCE(e.middle_name, ''),
                     COALESCE(e.plantilla_item_number, ''),
-                    COALESCE(e.position, ''),
+                    COALESCE(p.position_name, ''),
                     COALESCE(e.salary_grade, ''),
                     COALESCE(e.step_increment, ''),
                     COALESCE(e.date_original_appointment, ''),
@@ -366,6 +367,7 @@ try {
                     COALESCE(a.is_active, -1)
                 ))), 0) AS row_xor
             FROM employees e
+            LEFT JOIN positions p ON p.position_id = e.position_id
             LEFT JOIN accounts a ON a.employee_id = e.employee_id
         ")->fetch(PDO::FETCH_ASSOC) ?: [];
 
