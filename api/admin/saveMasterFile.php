@@ -1,6 +1,7 @@
 <?php
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/database.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 start_app_session();
 require_admin();
@@ -141,6 +142,7 @@ $invalidRows = [];
 $fileEmployeeNumbers = [];
 $fileEmails = [];
 $filePlantillas = [];
+$filePlantillas = [];
 
 foreach ($data['rows'] as $index => $row) {
 
@@ -248,20 +250,24 @@ foreach ($data['rows'] as $index => $row) {
         }
     }
 
+    $lastName = persys_normalize_employee_name($lastName);
+    $firstName = persys_normalize_employee_name($firstName);
+    $middleName = persys_normalize_employee_name($middleName);
+
     if ($lastName === '') {
         $errors[] = 'Last name is required.';
-    } else {
-        $lastName = persys_normalize_employee_name($lastName);
+    } elseif (preg_match('/\d/', $lastName)) {
+        $errors[] = 'Last name must contain letters only (no numbers).';
     }
 
     if ($firstName === '') {
         $errors[] = 'First name is required.';
-    } else {
-        $firstName = persys_normalize_employee_name($firstName);
+    } elseif (preg_match('/\d/', $firstName)) {
+        $errors[] = 'First name must contain letters only (no numbers).';
     }
 
-    if ($middleName !== '') {
-        $middleName = persys_normalize_employee_name($middleName);
+    if ($middleName !== '' && preg_match('/\d/', $middleName)) {
+        $errors[] = 'Middle name must contain letters only (no numbers).';
     }
 
     $sexValue = '';
@@ -276,10 +282,12 @@ foreach ($data['rows'] as $index => $row) {
         }
     }
 
-    // Validate Position against `positions` table
+    // Validate Position against `positions` table (supports both position_id and position name)
     $matchedPosition = null;
     if ($positionIdRaw !== '' && ctype_digit($positionIdRaw) && isset($positionsById[(int) $positionIdRaw])) {
         $matchedPosition = $positionsById[(int) $positionIdRaw];
+    } elseif ($position !== '' && ctype_digit($position) && isset($positionsById[(int) $position])) {
+        $matchedPosition = $positionsById[(int) $position];
     } elseif ($position !== '') {
         $posKey = strtolower(preg_replace('/\s+/', ' ', $position));
         if (isset($positionsByName[$posKey])) {
@@ -331,47 +339,51 @@ foreach ($data['rows'] as $index => $row) {
     |--------------------------------------------------------------------------
     */
 
-    if (
-        $salaryGrade !== '' &&
-        (filter_var($salaryGrade, FILTER_VALIDATE_INT) === false || (int) $salaryGrade < 1)
-    ) {
-
-        $errors[] =
-            'Salary grade must be a positive whole number (1 or higher).';
+    if ($salaryGrade !== '') {
+        if (str_starts_with($salaryGrade, '-')) {
+            $errors[] = 'Negative numbers are not allowed for Salary grade.';
+        } elseif (!ctype_digit($salaryGrade) || (int) $salaryGrade < 1 || (int) $salaryGrade > 20) {
+            $errors[] = 'Salary grade must be a whole number from 1 to 20.';
+        }
     }
 
-    if (
-        $stepIncrement !== '' &&
-        (filter_var($stepIncrement, FILTER_VALIDATE_INT) === false || (int) $stepIncrement < 1)
-    ) {
-
-        $errors[] =
-            'Step increment must be a positive whole number (1 or higher).';
+    if ($stepIncrement !== '') {
+        if (str_starts_with($stepIncrement, '-')) {
+            $errors[] = 'Negative numbers are not allowed for Step increment.';
+        } elseif (!ctype_digit($stepIncrement) || (int) $stepIncrement < 1 || (int) $stepIncrement > 5) {
+            $errors[] = 'Step increment must be a whole number from 1 to 5.';
+        }
     }
 
 
     /*
     |--------------------------------------------------------------------------
-    | Date validation
+    | Date validation (centralized server-driven DateValidator: appointment preset)
     |--------------------------------------------------------------------------
     */
 
-    if (
-        $dateOriginalAppointment !== '' &&
-        !isValidDate($dateOriginalAppointment)
-    ) {
-
-        $errors[] =
-            'Original appointment date is invalid.';
+    if ($dateOriginalAppointment !== '') {
+        $origCheck = DateValidator::validate(
+            $dateOriginalAppointment,
+            DateValidator::RULE_APPOINTMENT,
+            ['required' => true, 'label' => 'Original appointment date']
+        );
+        if (!$origCheck['valid']) {
+            $errors[] = $origCheck['error'];
+        }
     }
 
-    if (
-        $dateLastPromotion !== '' &&
-        !isValidDate($dateLastPromotion)
-    ) {
-
-        $errors[] =
-            'Last promotion date is invalid.';
+    if ($dateLastPromotion !== '') {
+        $promoCheck = DateValidator::validate(
+            $dateLastPromotion,
+            DateValidator::RULE_APPOINTMENT,
+            ['required' => false, 'label' => 'Last promotion date']
+        );
+        if (!$promoCheck['valid']) {
+            $errors[] = $promoCheck['error'];
+        } elseif ($dateOriginalAppointment !== '' && $dateLastPromotion < $dateOriginalAppointment) {
+            $errors[] = 'Last promotion date cannot be earlier than original appointment date.';
+        }
     }
 
 
@@ -444,6 +456,14 @@ foreach ($data['rows'] as $index => $row) {
             'Duplicate DepEd email in this upload.';
     }
 
+    $plantillaKey = strtoupper($plantillaItemNumber);
+    if (
+        $plantillaKey !== '' &&
+        isset($filePlantillas[$plantillaKey])
+    ) {
+        $errors[] = 'Duplicate plantilla item number in this upload.';
+    }
+
 
     if ($employeeNumber !== '') {
 
@@ -455,6 +475,10 @@ foreach ($data['rows'] as $index => $row) {
 
         $fileEmails[] =
             $emailKey;
+    }
+
+    if ($plantillaKey !== '') {
+        $filePlantillas[$plantillaKey] = true;
     }
 
 

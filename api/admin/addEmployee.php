@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/session.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -114,40 +115,35 @@ try {
     }
     $input['sex'] = $sexCheck['value'];
 
-    // Numeric validation.
-    foreach (['salary_grade', 'step_increment'] as $field) {
-        if (
-            !ctype_digit($input[$field]) ||
-            (int) $input[$field] < 1
-        ) {
-            employee_validation_error(
-                $field === 'salary_grade'
-                    ? 'Salary grade must be a positive integer.'
-                    : 'Step increment must be a positive integer.'
-            );
-        }
+    // Numeric validation: Salary Grade (1–20) & Step Increment (1–5), no negative numbers.
+    if (str_starts_with($input['salary_grade'], '-')) {
+        employee_validation_error('Negative numbers are not allowed for Salary Grade.');
+    }
+    if (!ctype_digit($input['salary_grade']) || (int) $input['salary_grade'] < 1 || (int) $input['salary_grade'] > 20) {
+        employee_validation_error('Salary grade must be a whole number from 1 to 20.');
     }
 
-    // Date validation.
-    foreach (
-        ['date_original_appointment', 'date_last_promotion']
-        as $field
-    ) {
-        $value = $input[$field];
+    if (str_starts_with($input['step_increment'], '-')) {
+        employee_validation_error('Negative numbers are not allowed for Step Increment.');
+    }
+    if (!ctype_digit($input['step_increment']) || (int) $input['step_increment'] < 1 || (int) $input['step_increment'] > 5) {
+        employee_validation_error('Step increment must be a whole number from 1 to 5.');
+    }
 
-        if ($field === 'date_last_promotion' && $value === '') {
-            continue;
-        }
-
-        $date = DateTime::createFromFormat('!Y-m-d', $value);
-
-        if (!$date || $date->format('Y-m-d') !== $value) {
-            employee_validation_error(
-                $field === 'date_original_appointment'
-                    ? 'Date of original appointment must be a valid date (YYYY-MM-DD).'
-                    : 'Date of last promotion must be a valid date (YYYY-MM-DD).'
-            );
-        }
+    // Centralized server-driven date validation (appointment preset: rolling 65-year min .. serverToday).
+    $dateRangeCheck = DateValidator::validateRange(
+        $input['date_original_appointment'],
+        $input['date_last_promotion'],
+        DateValidator::RULE_APPOINTMENT,
+        [
+            'start_required' => true,
+            'end_required'   => false,
+            'start_label'    => 'Date of original appointment',
+            'end_label'      => 'Date of last promotion',
+        ]
+    );
+    if (!$dateRangeCheck['valid']) {
+        employee_validation_error($dateRangeCheck['error'] ?? 'Invalid employment date.');
     }
 
     // DepEd email validation.

@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/HolidayService.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -233,28 +234,36 @@ try {
                 ]);
             }
 
-            $startYmd = HolidayService::normalizeDateYMD($startDate);
-            if ($startYmd === null) {
+            $startCheck = DateValidator::validate($startDate, DateValidator::RULE_LEAVE, [
+                'required' => true,
+                'label'    => 'Start Date',
+            ]);
+            if (!$startCheck['valid']) {
                 send_request_json(422, [
                     'success' => false,
-                    'message' => 'Please provide a valid Start Date (YYYY-MM-DD).'
+                    'message' => $startCheck['error']
                 ]);
             }
+            $startYmd = $startCheck['value'];
 
-            $tz      = new DateTimeZone('Asia/Manila');
+            $tz      = new DateTimeZone(DateValidator::TIMEZONE);
             $startDt = new DateTimeImmutable($startYmd . ' 00:00:00', $tz);
 
             if ($endDate === '') {
                 $endDt  = $startDt->modify('+104 days');
                 $endYmd = $endDt->format('Y-m-d');
             } else {
-                $endYmd = HolidayService::normalizeDateYMD($endDate);
-                if ($endYmd === null) {
+                $endCheck = DateValidator::validate($endDate, DateValidator::RULE_LEAVE, [
+                    'required' => true,
+                    'label'    => 'End Date',
+                ]);
+                if (!$endCheck['valid']) {
                     send_request_json(422, [
                         'success' => false,
-                        'message' => 'Please provide a valid End Date (YYYY-MM-DD).'
+                        'message' => $endCheck['error']
                     ]);
                 }
+                $endYmd = $endCheck['value'];
                 if ($endYmd < $startYmd) {
                     send_request_json(422, [
                         'success' => false,
@@ -289,18 +298,36 @@ try {
                 ]);
             }
 
-            $startYmd = HolidayService::normalizeDateYMD($startDate);
-            if ($startYmd === null) {
+            $startCheck = DateValidator::validate($startDate, DateValidator::RULE_LEAVE, [
+                'required' => true,
+                'label'    => 'Start Date',
+            ]);
+            if (!$startCheck['valid']) {
                 send_request_json(422, [
                     'success' => false,
-                    'message' => 'Please provide a valid Start Date (YYYY-MM-DD).'
+                    'message' => $startCheck['error']
                 ]);
             }
+            $startYmd = $startCheck['value'];
 
             $holidayService = new HolidayService($pdo);
-            $effectiveEnd = $endDate !== ''
-                ? $endDate
-                : $holidayService->findEndDateForWorkingDays($startYmd, 7);
+            if ($endDate !== '') {
+                $endCheck = DateValidator::validateRange($startYmd, $endDate, DateValidator::RULE_LEAVE, [
+                    'start_required' => true,
+                    'end_required'   => true,
+                    'start_label'    => 'Start Date',
+                    'end_label'      => 'End Date',
+                ]);
+                if (!$endCheck['valid']) {
+                    send_request_json(422, [
+                        'success' => false,
+                        'message' => $endCheck['error']
+                    ]);
+                }
+                $effectiveEnd = $endCheck['end'];
+            } else {
+                $effectiveEnd = $holidayService->findEndDateForWorkingDays($startYmd, 7);
+            }
 
             try {
                 $leaveCalc = $holidayService->calculateLeaveDays($startYmd, $effectiveEnd);
@@ -343,11 +370,29 @@ try {
                 ]);
             }
 
+            $leaveRangeCheck = DateValidator::validateRange(
+                $startDate,
+                $endDate,
+                DateValidator::RULE_LEAVE,
+                [
+                    'start_required' => true,
+                    'end_required'   => true,
+                    'start_label'    => 'Start Date',
+                    'end_label'      => 'End Date',
+                ]
+            );
+            if (!$leaveRangeCheck['valid']) {
+                send_request_json(422, [
+                    'success' => false,
+                    'message' => $leaveRangeCheck['error']
+                ]);
+            }
+
             // Compute exact net working days using local MySQL `holidays` cache
             // (excludes Saturday, Sunday, and any cached official/manual holiday)
             $holidayService = new HolidayService($pdo);
             try {
-                $leaveCalc = $holidayService->calculateLeaveDays($startDate, $endDate);
+                $leaveCalc = $holidayService->calculateLeaveDays($leaveRangeCheck['start'], $leaveRangeCheck['end']);
             } catch (InvalidArgumentException $e) {
                 send_request_json(422, [
                     'success' => false,

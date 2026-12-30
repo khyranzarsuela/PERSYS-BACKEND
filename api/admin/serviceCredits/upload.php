@@ -2,6 +2,7 @@
 
 require_once dirname(__DIR__, 3) . '/database.php';
 require_once dirname(__DIR__, 3) . '/session.php';
+require_once dirname(__DIR__, 3) . '/DateValidator.php';
 require_once dirname(__DIR__, 3) . '/vendor/autoload.php';
 
 use PhpOffice\PhpSpreadsheet\IOFactory;
@@ -511,6 +512,21 @@ try {
 
         if ($activityStartDate === null) {
             $errors[] = 'Date of activity is required or invalid.';
+        } else {
+            $actDateCheck = DateValidator::validateRange(
+                $activityStartDate,
+                $activityEndDate ?? $activityStartDate,
+                DateValidator::RULE_PAST_EVENT,
+                [
+                    'start_required' => true,
+                    'end_required'   => true,
+                    'start_label'    => 'Activity start date',
+                    'end_label'      => 'Activity end date',
+                ]
+            );
+            if (!$actDateCheck['valid']) {
+                $errors[] = $actDateCheck['error'];
+            }
         }
 
         if ($numberOfServiceCredits === '') {

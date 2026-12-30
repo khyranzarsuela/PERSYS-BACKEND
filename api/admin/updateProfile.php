@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/database.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/ProfileMediaHelper.php';
 
@@ -130,25 +131,33 @@ try {
     }
     $input['sex'] = $sexCheck['value'];
 
-    foreach (['salary_grade', 'step_increment'] as $field) {
-        if (!ctype_digit($input[$field]) || (int) $input[$field] < 1) {
-            profile_validation_error(
-                $field === 'salary_grade'
-                    ? 'Salary Grade must be a positive integer.'
-                    : 'Step Increment must be a positive integer.'
-            );
-        }
+    if (str_starts_with($input['salary_grade'], '-')) {
+        profile_validation_error('Negative numbers are not allowed for Salary Grade.');
+    }
+    if (!ctype_digit($input['salary_grade']) || (int) $input['salary_grade'] < 1 || (int) $input['salary_grade'] > 20) {
+        profile_validation_error('Salary Grade must be a whole number from 1 to 20.');
     }
 
-    foreach (['date_original_appointment', 'date_last_promotion'] as $field) {
-        $value = $input[$field];
-        if ($field === 'date_last_promotion' && $value === '') {
-            continue;
-        }
-        $date = DateTime::createFromFormat('!Y-m-d', $value);
-        if (!$date || $date->format('Y-m-d') !== $value) {
-            profile_validation_error('Invalid date for ' . $field . '.');
-        }
+    if (str_starts_with($input['step_increment'], '-')) {
+        profile_validation_error('Negative numbers are not allowed for Step Increment.');
+    }
+    if (!ctype_digit($input['step_increment']) || (int) $input['step_increment'] < 1 || (int) $input['step_increment'] > 5) {
+        profile_validation_error('Step Increment must be a whole number from 1 to 5.');
+    }
+
+    $dateRangeCheck = DateValidator::validateRange(
+        $input['date_original_appointment'],
+        $input['date_last_promotion'],
+        DateValidator::RULE_APPOINTMENT_EDIT,
+        [
+            'start_required' => true,
+            'end_required'   => false,
+            'start_label'    => 'Date of Original Appointment',
+            'end_label'      => 'Date of Last Promotion',
+        ]
+    );
+    if (!$dateRangeCheck['valid']) {
+        profile_validation_error($dateRangeCheck['error'] ?? 'Invalid employment date.');
     }
 
     if (!filter_var($input['deped_email'], FILTER_VALIDATE_EMAIL)) {

@@ -1,6 +1,7 @@
 <?php
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/database.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 require_once dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 use PhpOffice\PhpSpreadsheet\IOFactory;
@@ -103,42 +104,105 @@ $highestRow = $worksheet->getHighestRow();
 
 /*
 |--------------------------------------------------------------------------
-| Expected Excel headers
+| Expected Excel headers (New 13-column Master File format)
 |--------------------------------------------------------------------------
+| Primary format:
+|   Employee Number | Personnel Type | Last Name | First Name | Middle Name |
+|   Sex | Plantilla Number | Position (Position_id) | Salary Grade |
+|   Step Increment | Date of Original Appointment | Date of Last Promotion |
+|   DepEd Email
+|
+| Flexible header normalization supports aliases such as:
+|   - PLANTILLA NUMBER / PLANTILLA ITEM NUMBER
+|   - POSITION / POSITION (POSITION_ID) / POSITION_ID
 */
 
-$expectedHeadersBase = [
+$canonicalFieldMap = [
+    'EMPLOYEE NUMBER'              => 'employee_number',
+    'PERSONNEL TYPE'               => 'personnel_type',
+    'LAST NAME'                    => 'last_name',
+    'FIRST NAME'                   => 'first_name',
+    'MIDDLE NAME'                  => 'middle_name',
+    'SEX'                          => 'sex',
+    'PLANTILLA NUMBER'             => 'plantilla_item_number',
+    'PLANTILLA ITEM NUMBER'        => 'plantilla_item_number',
+    'POSITION'                     => 'position',
+    'POSITION (POSITION_ID)'       => 'position',
+    'POSITION(POSITION_ID)'        => 'position',
+    'POSITION_ID'                  => 'position',
+    'POSITION ID'                  => 'position',
+    'SALARY GRADE'                 => 'salary_grade',
+    'STEP INCREMENT'               => 'step_increment',
+    'DATE OF ORIGINAL APPOINTMENT' => 'date_original_appointment',
+    'DATE OF LAST PROMOTION'       => 'date_last_promotion',
+    'DEPED EMAIL'                  => 'deped_email',
+];
+
+$expectedDisplayHeaders = [
     'EMPLOYEE NUMBER',
+    'PERSONNEL TYPE',
     'LAST NAME',
     'FIRST NAME',
     'MIDDLE NAME',
-    'PLANTILLA ITEM NUMBER',
-    'POSITION',
+    'SEX',
+    'PLANTILLA NUMBER',
+    'POSITION (POSITION_ID)',
     'SALARY GRADE',
     'STEP INCREMENT',
     'DATE OF ORIGINAL APPOINTMENT',
     'DATE OF LAST PROMOTION',
-    'DEPED EMAIL',
-    'PERSONNEL TYPE'
+    'DEPED EMAIL'
 ];
 
-$expectedHeadersWithSex = array_merge($expectedHeadersBase, ['SEX']);
+$requiredCanonicalFields = [
+    'employee_number',
+    'personnel_type',
+    'last_name',
+    'first_name',
+    'middle_name',
+    'sex',
+    'plantilla_item_number',
+    'position',
+    'salary_grade',
+    'step_increment',
+    'date_original_appointment',
+    'date_last_promotion',
+    'deped_email',
+];
+
+$highestColIndex = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString(
+    $worksheet->getHighestColumn()
+);
+$scanMaxCol = max(13, min(26, $highestColIndex));
 
 $headers = [];
-for ($column = 1; $column <= count($expectedHeadersWithSex); $column++) {
-    $value = $worksheet->getCell([$column, 1])->getFormattedValue();
-    $headers[] = strtoupper(trim((string) $value));
+$colIndexByField = [];
+for ($column = 1; $column <= $scanMaxCol; $column++) {
+    $rawHeader = (string) $worksheet->getCell([$column, 1])->getFormattedValue();
+    $cleanHeader = strtoupper(preg_replace('/\s+/', ' ', trim($rawHeader)) ?? '');
+    if ($cleanHeader === '') {
+        continue;
+    }
+    $headers[] = $cleanHeader;
+    if (isset($canonicalFieldMap[$cleanHeader]) && !isset($colIndexByField[$canonicalFieldMap[$cleanHeader]])) {
+        $colIndexByField[$canonicalFieldMap[$cleanHeader]] = $column;
+    }
 }
 
-$hasSexColumn = ($headers === $expectedHeadersWithSex);
-$headersBaseSlice = array_slice($headers, 0, count($expectedHeadersBase));
+$missingFields = [];
+foreach ($requiredCanonicalFields as $reqField) {
+    if (!isset($colIndexByField[$reqField])) {
+        $missingFields[] = $reqField;
+    }
+}
 
-if (!$hasSexColumn && $headersBaseSlice !== $expectedHeadersBase) {
+if (!empty($missingFields)) {
     respond([
         'success' => false,
         'message' => 'The Excel headers do not match the required Employee Master File format.',
-        'expected_headers' => $expectedHeadersWithSex,
-        'received_headers' => $headers
+        'expected_headers' => $expectedDisplayHeaders,
+        'received_headers' => $headers,
+        'missing_fields' => $missingFields,
     ], 400);
 }
 
@@ -235,21 +299,27 @@ $pdo = db();
 
 $existingEmployees = $pdo
     ->query("
-        SELECT employee_number, deped_email
+        SELECT employee_number, deped_email, plantilla_item_number
         FROM employees
     ")
     ->fetchAll();
 
 $existingEmployeeNumbers = [];
 $existingEmails = [];
+$existingPlantillas = [];
 
 foreach ($existingEmployees as $employee) {
 
     $existingEmployeeNumbers[] =
-        strtolower(trim($employee['employee_number']));
+        strtolower(trim((string) ($employee['employee_number'] ?? '')));
 
     $existingEmails[] =
-        strtolower(trim($employee['deped_email']));
+        strtolower(trim((string) ($employee['deped_email'] ?? '')));
+
+    $pNum = strtoupper(trim((string) ($employee['plantilla_item_number'] ?? '')));
+    if ($pNum !== '') {
+        $existingPlantillas[] = $pNum;
+    }
 }
 
 
@@ -273,63 +343,64 @@ $duplicateCount = 0;
 
 $fileEmployeeNumbers = [];
 $fileEmails = [];
+$filePlantillas = [];
 
 
 for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
 
     /*
-     * Read values
+     * Read values using mapped column indices (supports the new 13-column order).
      */
 
-        $employeeNumber = cleanValue(
-            $worksheet->getCell([1, $rowNumber])->getFormattedValue()
-        );
+    $employeeNumber = cleanValue(
+        $worksheet->getCell([$colIndexByField['employee_number'], $rowNumber])->getFormattedValue()
+    );
 
-        $lastName = cleanValue(
-            $worksheet->getCell([2, $rowNumber])->getFormattedValue()
-        );
+    $personnelType = cleanValue(
+        $worksheet->getCell([$colIndexByField['personnel_type'], $rowNumber])->getFormattedValue()
+    );
 
-        $firstName = cleanValue(
-            $worksheet->getCell([3, $rowNumber])->getFormattedValue()
-        );
+    $lastName = cleanValue(
+        $worksheet->getCell([$colIndexByField['last_name'], $rowNumber])->getFormattedValue()
+    );
 
-        $middleName = cleanValue(
-            $worksheet->getCell([4, $rowNumber])->getFormattedValue()
-        );
+    $firstName = cleanValue(
+        $worksheet->getCell([$colIndexByField['first_name'], $rowNumber])->getFormattedValue()
+    );
 
-        $plantillaItemNumber = cleanValue(
-            $worksheet->getCell([5, $rowNumber])->getFormattedValue()
-        );
+    $middleName = cleanValue(
+        $worksheet->getCell([$colIndexByField['middle_name'], $rowNumber])->getFormattedValue()
+    );
 
-        $position = cleanValue(
-            $worksheet->getCell([6, $rowNumber])->getFormattedValue()
-        );
+    $sexRaw = cleanValue(
+        $worksheet->getCell([$colIndexByField['sex'], $rowNumber])->getFormattedValue()
+    );
 
-        $salaryGrade = cleanValue(
-            $worksheet->getCell([7, $rowNumber])->getFormattedValue()
-        );
+    $plantillaItemNumber = cleanValue(
+        $worksheet->getCell([$colIndexByField['plantilla_item_number'], $rowNumber])->getFormattedValue()
+    );
 
-        $stepIncrement = cleanValue(
-            $worksheet->getCell([8, $rowNumber])->getFormattedValue()
-        );
+    $position = cleanValue(
+        $worksheet->getCell([$colIndexByField['position'], $rowNumber])->getFormattedValue()
+    );
 
-        $originalAppointmentRaw =
-            $worksheet->getCell([9, $rowNumber])->getValue();
+    $salaryGrade = cleanValue(
+        $worksheet->getCell([$colIndexByField['salary_grade'], $rowNumber])->getFormattedValue()
+    );
 
-        $lastPromotionRaw =
-            $worksheet->getCell([10, $rowNumber])->getValue();
+    $stepIncrement = cleanValue(
+        $worksheet->getCell([$colIndexByField['step_increment'], $rowNumber])->getFormattedValue()
+    );
 
-        $depedEmail = cleanValue(
-            $worksheet->getCell([11, $rowNumber])->getFormattedValue()
-        );
+    $originalAppointmentRaw =
+        $worksheet->getCell([$colIndexByField['date_original_appointment'], $rowNumber])->getValue();
 
-        $personnelType = cleanValue(
-            $worksheet->getCell([12, $rowNumber])->getFormattedValue()
-        );
+    $lastPromotionRaw =
+        $worksheet->getCell([$colIndexByField['date_last_promotion'], $rowNumber])->getValue();
 
-        $sexRaw = $hasSexColumn
-            ? cleanValue($worksheet->getCell([13, $rowNumber])->getFormattedValue())
-            : '';
+    $depedEmail = cleanValue(
+        $worksheet->getCell([$colIndexByField['deped_email'], $rowNumber])->getFormattedValue()
+    );
 
     /*
      * Skip completely empty rows.
@@ -337,17 +408,18 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
 
     $allValues = [
         $employeeNumber,
+        $personnelType,
         $lastName,
         $firstName,
         $middleName,
+        $sexRaw,
         $plantillaItemNumber,
         $position,
         $salaryGrade,
         $stepIncrement,
         $originalAppointmentRaw,
         $lastPromotionRaw,
-        $depedEmail,
-        $personnelType
+        $depedEmail
     ];
 
     $hasAnyValue = false;
@@ -387,17 +459,21 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
      * Required fields.
      */
 
-    // Load positions lookup once for Excel preview validation
+    // Load positions lookup once (supports matching by BOTH position_id and position_name)
     static $previewPositionsMap = null;
+    static $previewPositionsById = null;
     if ($previewPositionsMap === null) {
         $previewPositionsMap = [];
+        $previewPositionsById = [];
         $pRows = $pdo->query('SELECT position_id, position_name, plantilla_code FROM positions')->fetchAll(PDO::FETCH_ASSOC);
         foreach ($pRows as $pr) {
-            $previewPositionsMap[strtolower(trim((string) $pr['position_name']))] = [
+            $item = [
                 'position_id'    => (int) $pr['position_id'],
                 'position_name'  => trim((string) $pr['position_name']),
                 'plantilla_code' => strtoupper(trim((string) ($pr['plantilla_code'] ?? ''))),
             ];
+            $previewPositionsById[$item['position_id']] = $item;
+            $previewPositionsMap[strtolower(trim((string) $pr['position_name']))] = $item;
         }
     }
 
@@ -412,20 +488,26 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
         }
     }
 
+    // Always normalize Last Name, First Name, Middle Name, and Plantilla Number to UPPERCASE for preview
+    $lastName = persys_normalize_employee_name($lastName);
+    $firstName = persys_normalize_employee_name($firstName);
+    $middleName = persys_normalize_employee_name($middleName);
+    $plantillaItemNumber = strtoupper(trim($plantillaItemNumber));
+
     if ($lastName === '') {
         $errors[] = 'Last name is required.';
-    } else {
-        $lastName = persys_normalize_employee_name($lastName);
+    } elseif (preg_match('/\d/', $lastName)) {
+        $errors[] = 'Last name must contain letters only (no numbers).';
     }
 
     if ($firstName === '') {
         $errors[] = 'First name is required.';
-    } else {
-        $firstName = persys_normalize_employee_name($firstName);
+    } elseif (preg_match('/\d/', $firstName)) {
+        $errors[] = 'First name must contain letters only (no numbers).';
     }
 
-    if ($middleName !== '') {
-        $middleName = persys_normalize_employee_name($middleName);
+    if ($middleName !== '' && preg_match('/\d/', $middleName)) {
+        $errors[] = 'Middle name must contain letters only (no numbers).';
     }
 
     $sexValue = '';
@@ -440,9 +522,13 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
         }
     }
 
+    // Resolve Position by numeric position_id OR by position_name (case-insensitive)
     $matchedPos = null;
     if ($position === '') {
         $errors[] = 'Position is required.';
+    } elseif (ctype_digit($position) && isset($previewPositionsById[(int) $position])) {
+        $matchedPos = $previewPositionsById[(int) $position];
+        $position   = $matchedPos['position_name'];
     } else {
         $posKey = strtolower(preg_replace('/\s+/', ' ', $position));
         if (isset($previewPositionsMap[$posKey])) {
@@ -462,8 +548,6 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
         } else {
             $plantillaItemNumber = $plantillaCheck['value'];
         }
-    } else {
-        $plantillaItemNumber = strtoupper($plantillaItemNumber);
     }
 
     if ($salaryGrade === '') {
@@ -476,6 +560,30 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
 
     if ($dateOriginalAppointment === null) {
         $errors[] = 'Original appointment date is invalid or missing.';
+    } else {
+        $origCheck = DateValidator::validate(
+            $dateOriginalAppointment,
+            DateValidator::RULE_APPOINTMENT,
+            ['required' => true, 'label' => 'Original appointment date']
+        );
+        if (!$origCheck['valid']) {
+            $errors[] = $origCheck['error'];
+        }
+    }
+
+    if ($lastPromotionRaw !== '' && $dateLastPromotion === null) {
+        $errors[] = 'Last promotion date is invalid.';
+    } elseif ($dateLastPromotion !== null) {
+        $promoCheck = DateValidator::validate(
+            $dateLastPromotion,
+            DateValidator::RULE_APPOINTMENT,
+            ['required' => false, 'label' => 'Last promotion date']
+        );
+        if (!$promoCheck['valid']) {
+            $errors[] = $promoCheck['error'];
+        } elseif ($dateOriginalAppointment !== null && $dateLastPromotion < $dateOriginalAppointment) {
+            $errors[] = 'Last promotion date cannot be earlier than original appointment date.';
+        }
     }
 
     if ($depedEmail === '') {
@@ -484,30 +592,28 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
 
 
     /*
-     * Salary grade validation.
+     * Salary grade validation (whole number 1 to 20, no negatives).
      */
 
-    /*
-     * Salary grade validation (positive whole number >= 1).
-     */
-
-    if (
-        $salaryGrade !== '' &&
-        (filter_var($salaryGrade, FILTER_VALIDATE_INT) === false || (int) $salaryGrade < 1)
-    ) {
-        $errors[] = 'Salary grade must be a positive whole number (1 or higher).';
+    if ($salaryGrade !== '') {
+        if (str_starts_with($salaryGrade, '-')) {
+            $errors[] = 'Negative numbers are not allowed for Salary grade.';
+        } elseif (!ctype_digit($salaryGrade) || (int) $salaryGrade < 1 || (int) $salaryGrade > 20) {
+            $errors[] = 'Salary grade must be a whole number from 1 to 20.';
+        }
     }
 
 
     /*
-     * Step increment validation (positive whole number >= 1).
+     * Step increment validation (whole number 1 to 5, no negatives).
      */
 
-    if (
-        $stepIncrement !== '' &&
-        (filter_var($stepIncrement, FILTER_VALIDATE_INT) === false || (int) $stepIncrement < 1)
-    ) {
-        $errors[] = 'Step increment must be a positive whole number (1 or higher).';
+    if ($stepIncrement !== '') {
+        if (str_starts_with($stepIncrement, '-')) {
+            $errors[] = 'Negative numbers are not allowed for Step increment.';
+        } elseif (!ctype_digit($stepIncrement) || (int) $stepIncrement < 1 || (int) $stepIncrement > 5) {
+            $errors[] = 'Step increment must be a whole number from 1 to 5.';
+        }
     }
 
 
@@ -578,6 +684,15 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
         $duplicateCount++;
     }
 
+    $plantillaKey = strtoupper($plantillaItemNumber);
+    if (
+        $plantillaKey !== '' &&
+        in_array($plantillaKey, $existingPlantillas, true)
+    ) {
+        $errors[] = 'Plantilla item number already exists in the database.';
+        $duplicateCount++;
+    }
+
 
     /*
      * Check duplicates inside uploaded Excel.
@@ -614,6 +729,14 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
         $duplicateCount++;
     }
 
+    if (
+        $plantillaKey !== '' &&
+        in_array($plantillaKey, $filePlantillas, true)
+    ) {
+        $errors[] = 'Duplicate plantilla item number in this Excel file.';
+        $duplicateCount++;
+    }
+
 
     /*
      * Remember current row for future duplicate checking.
@@ -625,6 +748,10 @@ for ($rowNumber = 2; $rowNumber <= $highestRow; $rowNumber++) {
 
     if ($depedEmail !== '') {
         $fileEmails[] = $emailKey;
+    }
+
+    if ($plantillaKey !== '') {
+        $filePlantillas[] = $plantillaKey;
     }
 
 
@@ -701,6 +828,8 @@ respond([
     'existing_employee_numbers' => $existingEmployeeNumbers,
 
     'existing_emails' => $existingEmails,
+
+    'existing_plantillas' => $existingPlantillas,
 
     'rows' => $rows
 

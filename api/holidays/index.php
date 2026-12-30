@@ -16,6 +16,7 @@ require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/HolidayService.php';
 require_once dirname(__DIR__, 2) . '/mailer.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -90,15 +91,21 @@ try {
         $start = trim((string) ($_GET['start'] ?? ''));
         $end   = trim((string) ($_GET['end'] ?? ''));
 
-        if ($start === '' || $end === '') {
+        $calcRange = DateValidator::validateRange($start, $end, DateValidator::RULE_LEAVE, [
+            'start_required' => true,
+            'end_required'   => true,
+            'start_label'    => 'Start date',
+            'end_label'      => 'End date',
+        ]);
+        if (!$calcRange['valid']) {
             send_holidays_json(422, [
                 'success' => false,
-                'message' => 'Both start and end dates (YYYY-MM-DD) are required.'
+                'message' => $calcRange['error']
             ]);
         }
 
         try {
-            $calc = $service->calculateLeaveDays($start, $end);
+            $calc = $service->calculateLeaveDays($calcRange['start'], $calcRange['end']);
         } catch (InvalidArgumentException $e) {
             send_holidays_json(422, [
                 'success' => false,
@@ -162,8 +169,19 @@ try {
             $date  = trim((string) ($input['date'] ?? ($input['holiday_date'] ?? '')));
             $name  = trim((string) ($input['name'] ?? ''));
 
+            $dateCheck = DateValidator::validate($date, DateValidator::RULE_HOLIDAY, [
+                'required' => true,
+                'label'    => 'Holiday date',
+            ]);
+            if (!$dateCheck['valid']) {
+                send_holidays_json(422, [
+                    'success' => false,
+                    'message' => $dateCheck['error']
+                ]);
+            }
+
             try {
-                $created = $service->addManualHoliday($date, $name, $adminActorId);
+                $created = $service->addManualHoliday($dateCheck['value'], $name, $adminActorId);
             } catch (InvalidArgumentException $e) {
                 send_holidays_json(422, [
                     'success' => false,
@@ -296,8 +314,20 @@ try {
             ? trim((string) $_GET['year'])
             : '';
 
-        if ($startParam !== '' && $endParam !== '') {
-            $holidays = $service->getHolidaysInRange($startParam, $endParam);
+        if ($startParam !== '' || $endParam !== '') {
+            $rangeCheck = DateValidator::validateRange($startParam, $endParam, DateValidator::RULE_FILTER, [
+                'start_required' => true,
+                'end_required'   => true,
+                'start_label'    => 'Start date',
+                'end_label'      => 'End date',
+            ]);
+            if (!$rangeCheck['valid']) {
+                send_holidays_json(422, [
+                    'success' => false,
+                    'message' => $rangeCheck['error']
+                ]);
+            }
+            $holidays = $service->getHolidaysInRange($rangeCheck['start'], $rangeCheck['end']);
         } elseif ($yearParam !== '' && strtolower($yearParam) !== 'all' && ctype_digit($yearParam)) {
             $holidays = $service->getHolidaysByYear((int) $yearParam);
         } else {

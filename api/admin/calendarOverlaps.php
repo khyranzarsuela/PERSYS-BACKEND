@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/GoogleCalendarService.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -76,6 +77,24 @@ try {
     }
     if ($endDate === '') {
         $endDate = $startDate;
+    }
+
+    $overlapRangeCheck = DateValidator::validateRange(
+        $startDate,
+        $endDate,
+        DateValidator::RULE_FILTER,
+        [
+            'start_required' => true,
+            'end_required'   => true,
+            'start_label'    => 'Start date',
+            'end_label'      => 'End date',
+        ]
+    );
+    if (!$overlapRangeCheck['valid']) {
+        send_overlap_json(422, [
+            'success' => false,
+            'message' => $overlapRangeCheck['error'] ?? 'Invalid overlap date range.'
+        ]);
     }
 
     $calService = new GoogleCalendarService();

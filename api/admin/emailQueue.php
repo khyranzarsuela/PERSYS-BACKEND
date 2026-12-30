@@ -336,6 +336,7 @@ try {
     ensure_email_queue_table($pdo);
 
     if ($method === 'GET') {
+        process_pending_service_credit_digests($pdo);
         $limit = isset($_GET['limit']) ? (int) $_GET['limit'] : 40;
         $snapshot = fetch_queue_snapshot($pdo, $limit);
 
@@ -363,6 +364,7 @@ try {
     if ($action === 'process_one') {
         $targetId = isset($input['id']) && is_numeric($input['id']) ? (int) $input['id'] : null;
         $processedItem = process_single_queue_item($pdo, $targetId);
+        process_pending_service_credit_digests($pdo);
         $snapshot = fetch_queue_snapshot($pdo, 40);
 
         send_eq_json(200, [

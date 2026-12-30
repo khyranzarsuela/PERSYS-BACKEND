@@ -4,6 +4,7 @@ require_once dirname(__DIR__, 3) . '/database.php';
 require_once dirname(__DIR__, 3) . '/session.php';
 require_once dirname(__DIR__, 3) . '/mailer.php';
 require_once dirname(__DIR__, 3) . '/GoogleCalendarService.php';
+require_once dirname(__DIR__, 3) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -400,39 +401,26 @@ try {
 
         /*
         |--------------------------------------------------------------------------
-        | ACTIVITY START DATE
+        | ACTIVITY START & END DATE (centralized server-driven past_event preset)
         |--------------------------------------------------------------------------
         */
 
-        if ($activityStartDate === null) {
-            $rowErrors[] =
-                'Activity start date is invalid or missing.';
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | ACTIVITY END DATE
-        |--------------------------------------------------------------------------
-        */
-
-        if ($activityEndDate === null) {
-            $rowErrors[] =
-                'Activity end date is invalid or missing.';
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | DATE RELATIONSHIP
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            $activityStartDate !== null &&
-            $activityEndDate !== null &&
-            $activityEndDate < $activityStartDate
-        ) {
-            $rowErrors[] =
-                'Activity end date cannot be earlier than the start date.';
+        $actDateCheck = DateValidator::validateRange(
+            cleanValue($row['activity_start_date'] ?? ''),
+            cleanValue($row['activity_end_date'] ?? ''),
+            DateValidator::RULE_PAST_EVENT,
+            [
+                'start_required' => true,
+                'end_required'   => true,
+                'start_label'    => 'Activity start date',
+                'end_label'      => 'Activity end date',
+            ]
+        );
+        if (!$actDateCheck['valid']) {
+            $rowErrors[] = $actDateCheck['error'];
+        } else {
+            $activityStartDate = $actDateCheck['start'];
+            $activityEndDate   = $actDateCheck['end'];
         }
 
         /*
@@ -466,8 +454,12 @@ try {
         |--------------------------------------------------------------------------
         */
 
+        $isManualUploadReq = strtolower(cleanValue($data['upload_source'] ?? '')) === 'manual';
+
         if ($nature === '') {
             $rowErrors[] = 'Nature of service credit is required.';
+        } elseif ($isManualUploadReq && $nature === 'WELLNESS') {
+            $rowErrors[] = 'Wellness credits cannot be added via Manual Upload.';
         } elseif (!isset($creditTypeMap[$nature])) {
             $rowErrors[] =
                 "Service credit type \"{$nature}\" is not configured in the Service Credit Types table.";
@@ -746,41 +738,108 @@ try {
         $empId = (int) $row['employee_id'];
         if (!isset($uniqueRecipients[$empId])) {
             $uniqueRecipients[$empId] = [
-                'email' => (string) ($row['deped_email'] ?? ''),
-                'name'  => (string) ($row['employee_name'] ?? '')
+                'employee_number' => (string) ($row['employee_number'] ?? ''),
+                'email'           => (string) ($row['deped_email'] ?? ''),
+                'name'            => (string) ($row['employee_name'] ?? '')
             ];
         }
     }
 
     $emailsSent = 0;
     $emailsFailed = 0;
+    $digestRecipients = [];
 
     foreach ($uniqueRecipients as $recipient) {
+        $queueId = null;
+        $initialErr = null;
         try {
-            $sent = send_service_credit_update_email(
+            $queueId = enqueue_service_credit_update_email(
                 $recipient['email'],
                 $recipient['name']
             );
 
-            if ($sent) {
+            if ($queueId !== null) {
                 $emailsSent++;
             } else {
                 $emailsFailed++;
+                $initialErr = 'Missing or invalid DepEd email address.';
             }
         } catch (Throwable $mailErr) {
             $emailsFailed++;
+            $initialErr = $mailErr->getMessage();
             error_log(sprintf(
                 'PERSYS Service Credits email dispatch error for "%s": %s',
                 $recipient['email'],
                 $mailErr->getMessage()
             ));
         }
+
+        $digestRecipients[] = [
+            'employee_number' => $recipient['employee_number'],
+            'name'            => $recipient['name'],
+            'email'           => $recipient['email'],
+            'queue_id'        => $queueId,
+            'initial_error'   => $initialErr,
+        ];
+    }
+
+    // Register completion digest for the uploading Administrator (sent once all affected users' emails finish)
+    try {
+        $uploaderAccountId = (int) ($_SESSION['account_id'] ?? 0);
+        if ($uploaderAccountId > 0 && !empty($digestRecipients)) {
+            $uStmt = $pdo->prepare("
+                SELECT
+                    e.deped_email,
+                    CONCAT(
+                        e.first_name,
+                        CASE
+                            WHEN e.middle_name IS NOT NULL AND e.middle_name <> ''
+                            THEN CONCAT(' ', e.middle_name)
+                            ELSE ''
+                        END,
+                        ' ',
+                        e.last_name
+                    ) AS full_name
+                FROM accounts a
+                INNER JOIN employees e ON e.employee_id = a.employee_id
+                WHERE a.account_id = ?
+                LIMIT 1
+            ");
+            $uStmt->execute([$uploaderAccountId]);
+            $uploaderRow = $uStmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($uploaderRow && !empty($uploaderRow['deped_email'])) {
+                $uploadSourceRaw = strtolower(cleanValue($data['upload_source'] ?? ''));
+                $uploadSource = ($uploadSourceRaw === 'manual' || stripos($fileName, 'manual') !== false)
+                    ? 'manual'
+                    : 'excel';
+
+                register_service_credit_email_digest(
+                    $pdo,
+                    $uploadBatchId,
+                    $uploaderAccountId,
+                    (string) $uploaderRow['deped_email'],
+                    (string) ($uploaderRow['full_name'] ?? 'Administrator'),
+                    $uploadSource,
+                    $fileName,
+                    count($validatedRows),
+                    $digestRecipients
+                );
+
+                // If 0 emails were queued (e.g., all recipients had invalid emails), finalize digest immediately
+                if ($emailsSent === 0) {
+                    process_pending_service_credit_digests($pdo);
+                }
+            }
+        }
+    } catch (Throwable $digestErr) {
+        error_log('PERSYS Service Credits digest registration error: ' . $digestErr->getMessage());
     }
 
     $totalRecipients = count($uniqueRecipients);
     $emailSummaryText = $emailsFailed === 0
-        ? "{$emailsSent} email notification(s) queued for delivery."
-        : "{$emailsSent} of {$totalRecipients} email notification(s) queued for delivery.";
+        ? "{$emailsSent} email notification(s) queued for delivery. You will receive a summary digest once all emails are processed."
+        : "{$emailsSent} of {$totalRecipients} email notification(s) queued for delivery. You will receive a summary digest once processing completes.";
 
     respond([
         'success' => true,

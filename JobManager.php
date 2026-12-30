@@ -1488,9 +1488,12 @@ HTML;
 
         $batch = $stmt->fetchAll(PDO::FETCH_ASSOC);
         if (empty($batch)) {
+            $digestsQueued = process_pending_service_credit_digests($this->pdo);
             return [
                 'records_processed' => 0,
-                'message'           => 'Email queue is empty (0 pending emails ready to send).'
+                'message'           => $digestsQueued > 0
+                    ? "Email queue was idle; queued {$digestsQueued} service credit completion digest email(s) for next run."
+                    : 'Email queue is empty (0 pending emails ready to send).'
             ];
         }
 
@@ -1588,12 +1591,15 @@ HTML;
             }
         }
 
+        $digestsQueued = process_pending_service_credit_digests($this->pdo);
+
         $msg = sprintf(
-            'Processed %d queued email(s): %d sent, %d scheduled for auto-retry, %d permanently failed.',
+            'Processed %d queued email(s): %d sent, %d scheduled for auto-retry, %d permanently failed.%s',
             $processedCount,
             $sentCount,
             $retriedCount,
-            $failedCount
+            $failedCount,
+            $digestsQueued > 0 ? " Queued {$digestsQueued} admin service-credit digest(s)." : ''
         );
 
         return [

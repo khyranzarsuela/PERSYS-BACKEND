@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/ReportExportHelper.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 function send_export_error(int $status, string $message): never
 {
@@ -42,22 +43,25 @@ if ($reportType !== 'summary_available_leave' && $reportType !== 'leave_reports'
     send_export_error(422, 'Invalid report type.');
 }
 
-$startDt = DateTime::createFromFormat('!Y-m-d', $startDate);
-$endDt   = DateTime::createFromFormat('!Y-m-d', $endDate);
-
-if (!$startDt || $startDt->format('Y-m-d') !== $startDate) {
-    send_export_error(422, 'Please provide a valid Start Date.');
+$rangeCheck = DateValidator::validateRange(
+    $startDate,
+    $endDate,
+    DateValidator::RULE_FILTER,
+    [
+        'start_required' => true,
+        'end_required'   => true,
+        'start_label'    => 'Start Date',
+        'end_label'      => 'End Date',
+    ]
+);
+if (!$rangeCheck['valid']) {
+    send_export_error(422, $rangeCheck['error'] ?? 'Invalid report date range.');
 }
 
-if (!$endDt || $endDt->format('Y-m-d') !== $endDate) {
-    send_export_error(422, 'Please provide a valid End Date.');
-}
+$startDt = DateValidator::parseStrictDate($startDate);
+$endDt   = DateValidator::parseStrictDate($endDate);
 
-if ($endDt < $startDt) {
-    send_export_error(422, 'End Date cannot be earlier than Start Date.');
-}
-
-if ($monthParam >= 1 && $monthParam <= 12) {
+if ($monthParam >= 1 && $monthParam <= 12 && $startDt !== null && $endDt !== null) {
     $startMonth = (int) $startDt->format('n');
     $endMonth   = (int) $endDt->format('n');
     if ($startMonth !== $monthParam || $endMonth !== $monthParam) {

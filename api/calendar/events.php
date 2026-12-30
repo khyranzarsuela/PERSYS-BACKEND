@@ -5,6 +5,7 @@ require_once dirname(__DIR__, 2) . '/database.php';
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/GoogleCalendarService.php';
 require_once dirname(__DIR__, 2) . '/HolidayService.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -54,11 +55,31 @@ try {
     $startParam = isset($_GET['start']) ? trim((string) $_GET['start']) : '';
     $endParam   = isset($_GET['end'])   ? trim((string) $_GET['end'])   : '';
 
+    $serverNow = DateValidator::serverNow();
     if ($startParam === '') {
-        $startParam = date('Y-m-01');
+        $startParam = $serverNow->format('Y-m-01');
     }
     if ($endParam === '') {
-        $endParam = date('Y-m-t', strtotime($startParam));
+        $startParsed = DateValidator::parseStrictDate($startParam);
+        $endParam = $startParsed ? $startParsed->format('Y-m-t') : $serverNow->format('Y-m-t');
+    }
+
+    $calRangeCheck = DateValidator::validateRange(
+        $startParam,
+        $endParam,
+        DateValidator::RULE_FILTER,
+        [
+            'start_required' => true,
+            'end_required'   => true,
+            'start_label'    => 'Calendar start date',
+            'end_label'      => 'Calendar end date',
+        ]
+    );
+    if (!$calRangeCheck['valid']) {
+        send_calendar_events_json(422, [
+            'success' => false,
+            'message' => $calRangeCheck['error'] ?? 'Invalid calendar date range.'
+        ]);
     }
 
     $calService = new GoogleCalendarService();

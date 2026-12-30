@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 2) . '/session.php';
 require_once dirname(__DIR__, 2) . '/ProfileMediaHelper.php';
+require_once dirname(__DIR__, 2) . '/DateValidator.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -77,7 +78,8 @@ try {
             'position' => current_employee_position(),
             'is_principal' => is_principal_admin(),
             'principal_features' => get_principal_feature_flags(),
-            'show_system_jobs_ui' => session_env_bool('SHOW_SYSTEM_JOBS_UI', false)
+            'show_system_jobs_ui' => session_env_bool('SHOW_SYSTEM_JOBS_UI', false),
+            'server_date' => DateValidator::serverToday()
         ]
     ]);
 

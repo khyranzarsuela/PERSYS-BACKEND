@@ -542,10 +542,9 @@ function send_raw_smtp_email(
 }
 
 /**
- * Enqueue the Service Credits Updated notification email for an employee.
- * Replaces blocking SMTP calls during bulk/manual service credit posting.
+ * Enqueue the Service Credits Updated notification email for an employee and return the queue ID.
  */
-function send_service_credit_update_email(string $recipientEmail, string $recipientName = ''): bool
+function enqueue_service_credit_update_email(string $recipientEmail, string $recipientName = ''): ?int
 {
     $recipientEmail = trim($recipientEmail);
     $greetingName = trim($recipientName) !== '' ? trim($recipientName) : 'Employee';
@@ -573,8 +572,400 @@ function send_service_credit_update_email(string $recipientEmail, string $recipi
 </div>
 HTML;
 
-    $queueId = enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText);
-    return $queueId !== null;
+    return enqueueEmail($recipientEmail, $subject, $bodyHtml, $bodyText);
+}
+
+/**
+ * Enqueue the Service Credits Updated notification email for an employee.
+ * Replaces blocking SMTP calls during bulk/manual service credit posting.
+ */
+function send_service_credit_update_email(string $recipientEmail, string $recipientName = ''): bool
+{
+    return enqueue_service_credit_update_email($recipientEmail, $recipientName) !== null;
+}
+
+/**
+ * Ensure the `service_credit_email_digests` table exists for tracking batch completion digests
+ * sent to the uploading Administrator after all affected employees' emails finish processing.
+ */
+function ensure_service_credit_digest_table(?PDO $pdo = null): void
+{
+    static $ensured = false;
+    if ($ensured) {
+        return;
+    }
+
+    $pdo = $pdo ?? db();
+    $pdo->exec("
+        CREATE TABLE IF NOT EXISTS service_credit_email_digests (
+            upload_batch_id BIGINT UNSIGNED PRIMARY KEY,
+            uploader_account_id INT NOT NULL,
+            uploader_email VARCHAR(255) NOT NULL,
+            uploader_name VARCHAR(255) NOT NULL,
+            upload_source VARCHAR(30) NOT NULL DEFAULT 'excel',
+            file_name VARCHAR(255) NOT NULL,
+            posted_count INT NOT NULL DEFAULT 0,
+            total_recipients INT NOT NULL DEFAULT 0,
+            recipients_json LONGTEXT NOT NULL,
+            digest_status ENUM('pending', 'sent', 'skipped') NOT NULL DEFAULT 'pending',
+            digest_sent_at DATETIME NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_sc_digest_status (digest_status, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    $ensured = true;
+}
+
+/**
+ * Register a Service Credit upload batch (Excel or Manual) so the uploading Admin receives
+ * a summary digest email once all affected users' queued emails finish sending.
+ *
+ * @param array<int, array{employee_number: string, name: string, email: string, queue_id: ?int, initial_error: ?string}> $recipients
+ */
+function register_service_credit_email_digest(
+    PDO $pdo,
+    int $uploadBatchId,
+    int $uploaderAccountId,
+    string $uploaderEmail,
+    string $uploaderName,
+    string $uploadSource,
+    string $fileName,
+    int $postedCount,
+    array $recipients
+): void {
+    $uploaderEmail = trim($uploaderEmail);
+    if ($uploadBatchId <= 0 || $uploaderEmail === '' || !filter_var($uploaderEmail, FILTER_VALIDATE_EMAIL)) {
+        return;
+    }
+
+    if (empty($recipients)) {
+        return;
+    }
+
+    try {
+        ensure_service_credit_digest_table($pdo);
+
+        $sourceNormalized = strtolower(trim($uploadSource)) === 'manual' ? 'manual' : 'excel';
+        $recipientsJson = json_encode(
+            array_values($recipients),
+            JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+        );
+        if (!is_string($recipientsJson)) {
+            return;
+        }
+
+        $stmt = $pdo->prepare("
+            INSERT INTO service_credit_email_digests (
+                upload_batch_id,
+                uploader_account_id,
+                uploader_email,
+                uploader_name,
+                upload_source,
+                file_name,
+                posted_count,
+                total_recipients,
+                recipients_json,
+                digest_status,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW())
+            ON DUPLICATE KEY UPDATE
+                recipients_json = VALUES(recipients_json),
+                total_recipients = VALUES(total_recipients)
+        ");
+
+        $stmt->execute([
+            $uploadBatchId,
+            $uploaderAccountId,
+            $uploaderEmail,
+            trim($uploaderName) !== '' ? trim($uploaderName) : 'Administrator',
+            $sourceNormalized,
+            trim($fileName) !== '' ? trim($fileName) : ($sourceNormalized === 'manual' ? 'Manual Upload' : 'Service Credits Upload'),
+            max(0, $postedCount),
+            count($recipients),
+            $recipientsJson,
+        ]);
+    } catch (Throwable $e) {
+        error_log('PERSYS Service Credit Digest register error: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Inspect pending Service Credit upload batches and, whenever ALL affected employees' emails
+ * in a batch have finished processing (status 'sent' or 'failed'), enqueue a single summary
+ * digest email to the uploading Administrator.
+ *
+ * Returns the number of admin digest emails newly enqueued.
+ */
+function process_pending_service_credit_digests(?PDO $pdo = null): int
+{
+    try {
+        $pdo = $pdo ?? db();
+        ensure_email_queue_table($pdo);
+        ensure_service_credit_digest_table($pdo);
+
+        $stmt = $pdo->query("
+            SELECT
+                upload_batch_id,
+                uploader_account_id,
+                uploader_email,
+                uploader_name,
+                upload_source,
+                file_name,
+                posted_count,
+                total_recipients,
+                recipients_json,
+                created_at
+            FROM service_credit_email_digests
+            WHERE digest_status = 'pending'
+            ORDER BY upload_batch_id ASC
+            LIMIT 25
+        ");
+
+        $pendingBatches = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
+        if (empty($pendingBatches)) {
+            return 0;
+        }
+
+        $claimStmt = $pdo->prepare("
+            UPDATE service_credit_email_digests
+            SET digest_status = 'sent',
+                digest_sent_at = NOW()
+            WHERE upload_batch_id = ?
+              AND digest_status = 'pending'
+        ");
+
+        $digestsQueued = 0;
+
+        foreach ($pendingBatches as $batch) {
+            $batchId = (int) $batch['upload_batch_id'];
+            $recipients = json_decode((string) ($batch['recipients_json'] ?? '[]'), true);
+            if (!is_array($recipients) || empty($recipients)) {
+                $pdo->prepare("UPDATE service_credit_email_digests SET digest_status = 'skipped' WHERE upload_batch_id = ?")->execute([$batchId]);
+                continue;
+            }
+
+            $queueIds = [];
+            foreach ($recipients as $rec) {
+                if (isset($rec['queue_id']) && is_numeric($rec['queue_id']) && (int) $rec['queue_id'] > 0) {
+                    $queueIds[] = (int) $rec['queue_id'];
+                }
+            }
+            $queueIds = array_values(array_unique($queueIds));
+
+            $queueMap = [];
+            if (!empty($queueIds)) {
+                $placeholders = implode(',', array_fill(0, count($queueIds), '?'));
+                $qStmt = $pdo->prepare("
+                    SELECT id, status, last_error, sent_at
+                    FROM email_queue
+                    WHERE id IN ({$placeholders})
+                ");
+                $qStmt->execute($queueIds);
+                foreach ($qStmt->fetchAll(PDO::FETCH_ASSOC) as $qRow) {
+                    $queueMap[(int) $qRow['id']] = $qRow;
+                }
+            }
+
+            // Wait until EVERY queued email in this batch has reached a terminal state ('sent' or 'failed')
+            $stillInProgress = false;
+            foreach ($queueIds as $qid) {
+                if (!isset($queueMap[$qid])) {
+                    continue;
+                }
+                $st = strtolower(trim((string) ($queueMap[$qid]['status'] ?? 'pending')));
+                if ($st === 'pending' || $st === 'processing') {
+                    $stillInProgress = true;
+                    break;
+                }
+            }
+
+            if ($stillInProgress) {
+                continue;
+            }
+
+            // Atomically claim so concurrent workers never send duplicate digests
+            $claimStmt->execute([$batchId]);
+            if ($claimStmt->rowCount() !== 1) {
+                continue;
+            }
+
+            $sentCount = 0;
+            $failedCount = 0;
+            $htmlRows = [];
+            $textLines = [];
+
+            foreach ($recipients as $idx => $rec) {
+                $rowNum  = $idx + 1;
+                $empNo   = trim((string) ($rec['employee_number'] ?? '—'));
+                $empName = trim((string) ($rec['name'] ?? 'Employee'));
+                $empMail = trim((string) ($rec['email'] ?? ''));
+                $qid     = isset($rec['queue_id']) && is_numeric($rec['queue_id']) ? (int) $rec['queue_id'] : 0;
+
+                $delivered = false;
+                $errDetail = trim((string) ($rec['initial_error'] ?? ''));
+
+                if ($qid > 0 && isset($queueMap[$qid])) {
+                    $qStatus = strtolower(trim((string) ($queueMap[$qid]['status'] ?? 'failed')));
+                    if ($qStatus === 'sent') {
+                        $delivered = true;
+                        $errDetail = '';
+                    } else {
+                        $errDetail = trim((string) ($queueMap[$qid]['last_error'] ?? 'Delivery failed.'));
+                    }
+                } elseif ($qid > 0) {
+                    $delivered = true;
+                } else {
+                    if ($errDetail === '') {
+                        $errDetail = 'Missing or invalid email address.';
+                    }
+                }
+
+                if ($delivered) {
+                    $sentCount++;
+                } else {
+                    $failedCount++;
+                }
+
+                $statusLabel = $delivered ? 'Sent' : 'Failed';
+                $badgeBg     = $delivered ? '#DCFCE7' : '#FEE2E2';
+                $badgeColor  = $delivered ? '#166534' : '#991B1B';
+
+                $safeEmpNo   = htmlspecialchars($empNo !== '' ? $empNo : '—', ENT_QUOTES, 'UTF-8');
+                $safeEmpName = htmlspecialchars($empName, ENT_QUOTES, 'UTF-8');
+                $safeEmpMail = htmlspecialchars($empMail !== '' ? $empMail : 'No email', ENT_QUOTES, 'UTF-8');
+                $safeErrHtml = $errDetail !== ''
+                    ? '<div style="font-size:11.5px;color:#991B1B;margin-top:3px;">' . htmlspecialchars($errDetail, ENT_QUOTES, 'UTF-8') . '</div>'
+                    : '';
+
+                $htmlRows[] = <<<HTML
+<tr>
+  <td style="padding:8px 10px;border-bottom:1px solid #ece7f8;color:#6b7280;text-align:center;">{$rowNum}</td>
+  <td style="padding:8px 10px;border-bottom:1px solid #ece7f8;font-weight:700;color:#2D0057;">{$safeEmpNo}</td>
+  <td style="padding:8px 10px;border-bottom:1px solid #ece7f8;font-weight:600;color:#1f2937;">{$safeEmpName}</td>
+  <td style="padding:8px 10px;border-bottom:1px solid #ece7f8;color:#4b5563;">{$safeEmpMail}</td>
+  <td style="padding:8px 10px;border-bottom:1px solid #ece7f8;text-align:center;">
+    <span style="display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;background:{$badgeBg};color:{$badgeColor};">{$statusLabel}</span>
+    {$safeErrHtml}
+  </td>
+</tr>
+HTML;
+
+                $textLines[] = sprintf(
+                    '%d. [%s] %s (%s) — %s%s',
+                    $rowNum,
+                    $empNo !== '' ? $empNo : 'N/A',
+                    $empName,
+                    $empMail !== '' ? $empMail : 'No email',
+                    $statusLabel,
+                    $errDetail !== '' ? " ({$errDetail})" : ''
+                );
+            }
+
+            $totalAffected = count($recipients);
+            $sourceLabel   = strtolower((string) ($batch['upload_source'] ?? 'excel')) === 'manual'
+                ? 'Manual Service Credit Upload'
+                : 'Excel Service Credit Upload';
+            $fileNameLabel = trim((string) ($batch['file_name'] ?? 'Service Credits Upload'));
+            $postedCount   = (int) ($batch['posted_count'] ?? $totalAffected);
+            $adminName     = trim((string) ($batch['uploader_name'] ?? 'Administrator'));
+            $adminEmail    = trim((string) ($batch['uploader_email'] ?? ''));
+
+            $completedAt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Manila')))->format('F j, Y, g:i A');
+
+            $subject = sprintf(
+                'PERSYS Service Credits Email Digest: %d of %d Personnel Notified (Batch #%d)',
+                $sentCount,
+                $totalAffected,
+                $batchId
+            );
+
+            $bodyText =
+                "Hello {$adminName},\n\n" .
+                "All email notifications for your recent {$sourceLabel} have finished processing.\n\n" .
+                "SUMMARY\n" .
+                "  Batch Reference:   #{$batchId} ({$fileNameLabel})\n" .
+                "  Upload Method:     {$sourceLabel}\n" .
+                "  Records Posted:    {$postedCount}\n" .
+                "  Affected Personnel:{$totalAffected}\n" .
+                "  Delivered (Sent):  {$sentCount}\n" .
+                "  Failed:            {$failedCount}\n" .
+                "  Completed At:      {$completedAt}\n\n" .
+                "AFFECTED PERSONNEL ({$totalAffected})\n" .
+                implode("\n", $textLines) . "\n\n" .
+                "Thank you,\n" .
+                "PERSYS – Personnel Information Management System";
+
+            $safeAdminName  = htmlspecialchars($adminName, ENT_QUOTES, 'UTF-8');
+            $safeSource     = htmlspecialchars($sourceLabel, ENT_QUOTES, 'UTF-8');
+            $safeFile       = htmlspecialchars($fileNameLabel, ENT_QUOTES, 'UTF-8');
+            $safeCompleted  = htmlspecialchars($completedAt, ENT_QUOTES, 'UTF-8');
+            $htmlRowsJoined = implode("\n", $htmlRows);
+
+            $bodyHtml = <<<HTML
+<div style="font-family: Arial, sans-serif; max-width: 720px; margin: 0 auto; border: 1px solid #e5dff5; border-radius: 12px; overflow: hidden;">
+  <div style="background: #2D0057; color: #ffffff; padding: 20px 24px;">
+    <h2 style="margin: 0; font-size: 18px; color: #F5C518;">PERSYS — Service Credits Email Delivery Digest</h2>
+    <p style="margin: 6px 0 0; font-size: 13px; color: #e9d5ff;">{$safeSource} • Batch #{$batchId}</p>
+  </div>
+  <div style="padding: 22px 24px; color: #1f2937; line-height: 1.55;">
+    <p style="margin-top: 0;">Hello <strong>{$safeAdminName}</strong>,</p>
+    <p>All email notifications for your recent <strong>{$safeSource}</strong> (<code>{$safeFile}</code>) have finished processing. Here is the delivery summary:</p>
+
+    <table style="width: 100%; border-collapse: separate; border-spacing: 8px 0; margin: 14px -8px 18px;">
+      <tr>
+        <td style="width: 33.3%; background: #faf5ff; border: 1px solid #e9d5ff; border-radius: 10px; padding: 12px 14px; text-align: center;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #6B0FBA;">Affected Personnel</div>
+          <div style="font-size: 22px; font-weight: 800; color: #2D0057; margin-top: 4px;">{$totalAffected}</div>
+        </td>
+        <td style="width: 33.3%; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 12px 14px; text-align: center;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #15803d;">Delivered (Sent)</div>
+          <div style="font-size: 22px; font-weight: 800; color: #166534; margin-top: 4px;">{$sentCount}</div>
+        </td>
+        <td style="width: 33.3%; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 12px 14px; text-align: center;">
+          <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #b91c1c;">Failed</div>
+          <div style="font-size: 22px; font-weight: 800; color: #991b1b; margin-top: 4px;">{$failedCount}</div>
+        </td>
+      </tr>
+    </table>
+
+    <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 16px;">
+      <tr><td style="padding: 4px 0; color: #6b7280; width: 160px;">Source / File:</td><td style="padding: 4px 0; font-weight: 600;">{$safeFile}</td></tr>
+      <tr><td style="padding: 4px 0; color: #6b7280;">Credit Entries Posted:</td><td style="padding: 4px 0; font-weight: 600;">{$postedCount}</td></tr>
+      <tr><td style="padding: 4px 0; color: #6b7280;">Completed At:</td><td style="padding: 4px 0; font-weight: 600;">{$safeCompleted}</td></tr>
+    </table>
+
+    <h3 style="margin: 18px 0 8px; font-size: 14px; color: #2D0057;">Affected Personnel List ({$totalAffected})</h3>
+    <table style="width: 100%; border-collapse: collapse; font-size: 12.5px; border: 1px solid #e5dff5;">
+      <thead>
+        <tr style="background: #f3e8ff; color: #2D0057; text-align: left;">
+          <th style="padding: 8px 10px; text-align: center; width: 36px;">#</th>
+          <th style="padding: 8px 10px;">Employee #</th>
+          <th style="padding: 8px 10px;">Name</th>
+          <th style="padding: 8px 10px;">DepEd Email</th>
+          <th style="padding: 8px 10px; text-align: center;">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {$htmlRowsJoined}
+      </tbody>
+    </table>
+
+    <p style="margin-top: 20px; margin-bottom: 0; color: #6b7280; font-size: 12px;">Thank you,<br><strong>PERSYS – Personnel Information Management System</strong></p>
+  </div>
+</div>
+HTML;
+
+            if (enqueueEmail($adminEmail, $subject, $bodyHtml, $bodyText) !== null) {
+                $digestsQueued++;
+            }
+        }
+
+        return $digestsQueued;
+    } catch (Throwable $e) {
+        error_log('PERSYS Service Credit Digest processor error: ' . $e->getMessage());
+        return 0;
+    }
 }
 
 /**
